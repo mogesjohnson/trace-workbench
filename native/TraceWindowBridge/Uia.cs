@@ -341,8 +341,9 @@ internal static partial class Program
 
     // Firefox marks a row of a web page's <select> list through UI Automation but never sends the page its
     // change event, and a click on the row that is marked then sends none either. Such a row needs the
-    // pointer. A list the page built itself would work but looks the same here (role, states and patterns were
-    // compared), so it is refused too. Radio buttons and the list of a combo box are left alone.
+    // pointer. A row the page built itself does hear it. UI Automation shows both alike (role, states, patterns);
+    // only the tag in Firefox's IAccessible2 attributes tells them apart, and a row without a known tag is refused.
+    // Radio buttons and the list of a combo box are left alone.
     private static void RefuseUnheard(IUIAutomationElement element)
     {
         const int ControlType = 30003, FrameworkId = 30024, AriaRole = 30101, ListItem = 50007, ComboBox = 50003;
@@ -350,7 +351,41 @@ internal static partial class Program
         var walker = Automation.RawViewWalker;
         IUIAutomationElement? above = element;
         for (var i = 0; i < 3 && (above = walker.GetParentElement(above)) is not null; i++) if (above.GetCurrentPropertyValue(ControlType) is ComboBox) return;
+        if (GeckoTag(element) is { } tag && tag != "option") return;
         throw new BridgeException("page_not_told", "In Firefox a page may not notice a row picked this way, so nothing was done. Click the row instead (scroll_into_view first if it is off screen).");
+    }
+
+    // The HTML tag behind a Firefox control, or null when it cannot be told. The last number of its UIA runtime id
+    // is its MSAA child id. Firefox registers the proxy for IAccessible2 when it is installed.
+    private static string? GeckoTag(IUIAutomationElement element)
+    {
+        const int RuntimeId = 30000;
+        try
+        {
+            if (element.GetCurrentPropertyValue(RuntimeId) is not int[] { Length: 4 } id || id[0] != 42) return null;
+            if (AccessibleObjectFromEvent(id[1], ObjidClient, id[3], out var found, out var child) != 0 || found is not IAccessibleServices services || child is not (null or 0)) return null;
+            var service = typeof(IAccessible2).GUID;
+            // The first question to a page can come back empty; the second one is answered.
+            for (var i = 0; i < 2; i++)
+                if (services.QueryService(ref service, ref service, out var described) == 0 && described is IAccessible2 item && item.Attributes(out var text) == 0 && text is not null
+                    && text.Split(';').FirstOrDefault(part => part.StartsWith("tag:", StringComparison.Ordinal)) is { } tag) return tag[4..].ToLowerInvariant();
+        }
+        catch (Exception) { }
+        return null;
+    }
+    private const int ObjidClient = -4;
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromEvent(nint hwnd, int objectId, int childId, [MarshalAs(UnmanagedType.IUnknown)] out object? accessible, [MarshalAs(UnmanagedType.Struct)] out object? child);
+    [ComImport, Guid("6d5140c1-7436-11ce-8034-00aa006009fa"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAccessibleServices { [PreserveSig] int QueryService(ref Guid service, ref Guid wanted, [MarshalAs(UnmanagedType.IUnknown)] out object? found); }
+    // IDispatch (4), IAccessible (21) and the first 17 of IAccessible2 stand before the one that is used.
+    [ComImport, Guid("e89f726e-c4f4-4c19-bb19-b647d7fa8478"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAccessible2
+    {
+        void D1(); void D2(); void D3(); void D4();
+        void A1(); void A2(); void A3(); void A4(); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); void A14(); void A15(); void A16(); void A17(); void A18(); void A19(); void A20(); void A21();
+        void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); void B8(); void B9(); void B10(); void B11(); void B12(); void B13(); void B14(); void B15(); void B16(); void B17();
+        [PreserveSig] int Attributes([MarshalAs(UnmanagedType.BStr)] out string? attributes);
     }
 
     // Selects one observed item without opening it, or lets it scroll itself into view. No pointer.

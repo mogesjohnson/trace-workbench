@@ -245,6 +245,25 @@ test('an item the bridge has just selected and focused is named without a tree r
     const moved = await run({ later }); assert.deepEqual([moved.result.details?.outcome, moved.keys], ['not_dispatched', 0], later.name);
   }
 });
+test('a key from an item named by its focus alone names the neighbour the same way, but nothing of another kind', async () => {
+  const row = n => ({ ...button, selector: 'row' + n, name: 'row ' + n, type: 'ListItem', automationId: undefined, className: 'Row' });
+  const run = async (focus, follows = true) => {
+    const f = withRoot(fixture(), { ...button }, { className: 'Main' }), first = await f.backend.observe({ window, includeScreenshot: false, related: true });
+    const inner = f.backend.supervisor.run, old = { ...first.elements[0], id: 'row9', name: 'row 9', controlType: 'ListItem', className: 'Row' }; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      if (provider === 'bridge' && args[0] === 'focus') return { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: focus }) };
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), className: 'Main' }) } : reply; };
+    const state = await f.backend.observe({ window, includeScreenshot: false, related: true, known: { ...first, rootClassName: 'Main', elements: [...first.elements, old], focused: { hasFocus: true, elementId: 'row9' }, focusAdded: 'row9', ...(follows ? { focusFollows: true } : {}) } });
+    const trees = sent(f, 'tree').length; f.calls.length = 0;
+    const result = await f.backend.act({ window, observation: state, action: { type: 'press_key', key: 'down' } }).catch(error => error);
+    return { state, trees, result, keys: sent(f, 'keys').length };
+  };
+  const good = await run(row(10));
+  assert.deepEqual([good.trees, good.state.focused.elementId, good.state.focusAdded, good.state.focusFollows], [0, 'row10', 'row10', undefined]);
+  assert.deepEqual([good.result.performed, good.keys, good.state.elements.some(item => item.id === 'row9')], [true, 1, false], String(good.result.message));
+  assert.ok((await run(row(10), false)).trees >= 1);
+  for (const other of [{ ...row(10), type: 'Edit' }, { ...row(10), className: 'Other' }]) assert.ok((await run(other)).trees >= 1, other.type);
+});
 // Chromium builds a page's tree only after the first request: that read has no Document at all.
 test('the first look at a Chromium window waits for its page, once, and only there', async () => {
   const page = { selector: 'page', type: 'Document', x: 10, y: 20, width: 100, height: 80 }, full = { ...page, children: [{ ...button }] };

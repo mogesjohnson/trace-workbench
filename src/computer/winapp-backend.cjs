@@ -1011,10 +1011,13 @@ class WinappBackend {
       }
     }
     catch (error) { if (signal?.aborted) throw error; focused = { available: false, code: error.code || 'focus_query_failed' }; }
-    if (reused && known.focusOnChosen && focused.hasFocus && !focused.elementId) {
+    if (reused && (known.focusOnChosen || known.focusFollows) && focused.hasFocus && !focused.elementId) {
       const chosen = await measure('focus', () => this.focusedItem(window, signal));
-      if (chosen && !state.elements.some(item => item.id === chosen.id)) {
-        const elements = [...state.elements, chosen], again = await measure('focus', () => this.focused(window, signal, elements));
+      // A key can also open an editor or a dialog in the window. Only a neighbour of the same kind is named this way.
+      const last = known.elements?.find(item => item.id === known.focused?.elementId), kin = known.focusOnChosen || last && chosen?.controlType === last.controlType && chosen.className === last.className;
+      if (chosen && kin && !state.elements.some(item => item.id === chosen.id)) {
+        // One control at a time is named from the focus alone: the bridge can only read that one again.
+        const elements = [...state.elements.filter(item => item.id !== known.focusAdded), chosen], again = await measure('focus', () => this.focused(window, signal, elements));
         if (again.elementId === chosen.id) { state.elements = elements; state.focusAdded = chosen.id; focused = again; }
       }
     }
@@ -1031,7 +1034,7 @@ class WinappBackend {
     if (known.rootElementId !== undefined || !known.uiaBounds || typeof known.rootClassName !== 'string') return null;
     const root = await this.served('root', window, signal);
     if (!root || root.className !== known.rootClassName || mayConfirm(window, root.className) || !sameBounds(bounds(root.bounds), known.uiaBounds)) return null;
-    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, ...state } = known;
+    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, focusFollows, ...state } = known;
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it
