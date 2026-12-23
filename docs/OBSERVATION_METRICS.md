@@ -76,3 +76,15 @@ At source `593e309`, [four owned-fixture observations](../evidence/v2-observatio
 The two earlier precondition stops remain [blocked evidence](../evidence/v2-observation-profile/blocked-2026-10-31.json). After explicit renewed owner readiness, one preparatory fixture activation established foreground for the completed run. No accepted desktop workflow was repeated.
 
 For 1.1.0, retain the remaining independent controller/backend status and identity checks. Provider time dominates this small sample, but inclusive aggregate spans do not isolate status or startup savings, nor prove a safe shared receipt lifetime. Additional consolidation needs a separate freshness design and targeted measurement. These four observations close the diagnostic selection gate; they are not comparative speedup, isolated helper-startup, cold/warm or model-latency evidence.
+
+## Helper start cost, 22 December 2026
+
+One Calculator window, one PC, .NET 10, caller-side times of the controller (no MCP transport, no model time). Every act starts 15 helper processes in sequence, so the cost per start dominates. The supervisor added 15 to 20 ms per start: a hidden console host that stayed in the job after the helper ended, and a 10 ms poll that Windows rounds up to 15.6 ms. Helpers now start without a console, the supervisor waits on the process handle, and the window bridge skips loading culture data (`InvariantGlobalization`).
+
+| Step | Before (3 runs) | After (5 runs) |
+| --- | --- | --- |
+| act `invoke`, summary | 1489 to 1567 ms | 1146 to 1175 ms |
+| observe, full image | 1162 to 1285 ms | 923 to 1024 ms |
+| observe, no image | 868 to 869 ms | 653 to 665 ms |
+
+The job, suspended start, durable identity, integrity check and every identity guard are unchanged. Dropping the identity read before activation would save about 65 ms more; it was tried and put back, because it would bring a replaced window to the front before refusing. Running UIA reads in parallel is no option: five at once took 2.1 s instead of 0.08 s each.

@@ -13,7 +13,8 @@ internal static class Native
     public const int WmKeyDown = 0x0100, WmKeyUp = 0x0101, WmSysKeyDown = 0x0104, WmSysKeyUp = 0x0105, WmQuit = 0x0012, WmUser = 0x0400;
     public const uint LowLevelInjected = 0x10;
     public const uint JobKillOnClose = 0x2000, JobDieOnUnhandledException = 0x400;
-    public const uint CreateBreakawayFromJob = 0x01000000, CreateSuspended = 0x4, CreateNoWindow = 0x08000000;
+    public const uint CreateBreakawayFromJob = 0x01000000, CreateSuspended = 0x4, CreateNoWindow = 0x08000000,
+        DetachedProcess = 0x8; // no console at all: a hidden console host would stay in the job for another ~15 ms
     public const uint PipeAccessDuplex = 0x3, FileFlagFirstPipeInstance = 0x00080000, PipeRejectRemoteClients = 0x8;
     public const int ErrorAccessDenied = 5, ErrorPipeBusy = 231;
 

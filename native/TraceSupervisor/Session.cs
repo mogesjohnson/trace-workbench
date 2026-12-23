@@ -268,7 +268,7 @@ internal sealed class SupervisorSession : IDisposable
                 if (cancellation.IsCancellationRequested) { interrupted = stopCode ?? "cancelled"; break; }
                 if (clock.ElapsedMilliseconds >= timeout) { interrupted = "native_timeout"; break; }
                 if (child.Output.IsFaulted || child.Errors.IsFaulted) { interrupted = "output_limit"; break; }
-                await Task.Delay(10);
+                await child.WaitDrained(10);
             }
             if (interrupted is not null)
             {

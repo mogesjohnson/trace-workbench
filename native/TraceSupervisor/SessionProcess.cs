@@ -173,7 +173,7 @@ internal sealed class OperationProcess : IDisposable
             var startup = new Native.StartupInfo { Size = Marshal.SizeOf<Native.StartupInfo>(), Flags = 0x100 /* STARTF_USESTDHANDLES */,
                 StdInput = inRead, StdOutput = outWrite, StdError = errWrite };
             var command = new StringBuilder(string.Join(" ", new[] { provider.Path }.Concat(args).Select(Quote)));
-            if (!Native.CreateProcess(provider.Path, command, 0, 0, true, Native.CreateSuspended | Native.CreateNoWindow, 0,
+            if (!Native.CreateProcess(provider.Path, command, 0, 0, true, Native.CreateSuspended | Native.DetachedProcess, 0,
                 Path.GetDirectoryName(provider.Path), ref startup, out var created)) throw new TraceError("child_start_failed", "The configured operation provider could not start.");
             owned.Handle = created.Process; owned.thread = created.Thread;
             if (!Native.AssignProcessToJobObject(owned.Job, owned.Handle)) throw new TraceError("job_assignment_failed", "The suspended input process could not enter its operation job.");
@@ -205,6 +205,15 @@ internal sealed class OperationProcess : IDisposable
         Started = true;
         Native.CloseHandle(thread); thread = 0;
     }
+
+    // Returns as soon as the job is drained, or after about `milliseconds`. Task.Delay(10) rounds up to
+    // the 15.6 ms system timer, which cost every one of the ~15 calls of an action one more tick.
+    public Task<bool> WaitDrained(int milliseconds) => Task.Run(() =>
+    {
+        if (!Exited) Native.WaitForSingleObject(Handle, (uint)milliseconds);
+        for (var spin = 0; spin < 5 && Exited && !Drained(); spin++) Thread.Sleep(1);
+        return Drained();
+    });
 
     public bool Drained()
     {

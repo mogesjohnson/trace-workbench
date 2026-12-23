@@ -52,6 +52,20 @@ class BackendError extends Error {
 }
 
 function fail(code, message, details) { throw new BackendError(code, message, details); }
+// Windows' own confirmation boxes ("Destination Folder Access Denied", "Replace or Skip Files") open with the
+// focus on the button that says yes, so typed text or Enter confirms them unread. Answer one with a click or
+// invoke on the button itself. File Explorer's other dialogs have a field or tabs, or a single button.
+const CONFIRMATION_KEYS = new Set(['escape', 'esc', 'tab', 'shift+tab']);
+function confirmationBox(window, { rootClassName: className, rootElementId, elements = [] }) {
+  if (className === 'OperationStatusWindow') return true;
+  if (className !== '#32770' || String(window.processName).toLowerCase().replace(/\.exe$/, '') !== 'explorer') return false;
+  // A scoped read sees only part of the box, so there the missing field or tab decides alone.
+  return (rootElementId !== undefined || elements.filter(element => element.controlType === 'Button' && element.className === 'Button').length >= 2)
+    && !elements.some(element => ['Edit', 'ComboBox', 'Tab'].includes(element.controlType));
+}
+function assertNotConfirmation(window, state) {
+  if (confirmationBox(window, state)) fail('confirmation_box', 'Windows is asking for a confirmation, and its confirming button has the focus. Text and Enter are not sent to it. Read the box, then click the button you mean (escape cancels).', { outcome: 'not_dispatched' });
+}
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
 function id(value) {
   const str = String(value);
@@ -568,7 +582,7 @@ class WinappBackend {
       active.delete(element);
     };
     for (const element of starts) visit(element);
-    return { bounds: bounds(root), rootSelector: selector(root.selector), elements: flat, hierarchy,
+    return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
       ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
@@ -787,7 +801,15 @@ class WinappBackend {
     // frame. A PrintWindow fallback with different bounds is rejected by the exact dimension check.
     let size;
     if (includeScreenshot) {
-      const screenshot = await measure('capture', () => this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal));
+      const shoot = () => measure('capture', () => this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal));
+      let screenshot;
+      // winapp's GetDIBits fails now and then on a window that captures fine a moment later. A read-only
+      // capture is repeated once; the checks around it still bracket the picture that is used.
+      try { screenshot = await shoot(); }
+      catch (error) {
+        if (signal?.aborted || error.code !== 'internal_error' || !/GetDIBits/.test(error.message)) throw error;
+        screenshot = await shoot();
+      }
       if (String(screenshot.hwnd) !== window.id || screenshot.processId !== window.pid || path.resolve(screenshot.filePath || '') !== path.resolve(screenshotPath) || screenshot.windows?.length > 1) fail('invalid_screenshot', 'Screenshot provenance does not match the selected window.');
       const png = await measure('backendPngRead', () => readPngHeader(screenshotPath));
       count('backendPngRead', png.length);
@@ -884,6 +906,7 @@ class WinappBackend {
         }
         break;
       case 'type_text':
+        assertNotConfirmation(window, fresh);
         if (action.expectedFocusElementId !== undefined) {
           if (observation.focused?.available !== true || observation.focused.hasFocus !== true
             || observation.focused.elementId !== action.expectedFocusElementId) {
@@ -894,6 +917,7 @@ class WinappBackend {
         verb = 'send-keys'; positional = [action.text]; options = ['--via', 'send-input', '--verbatim']; break;
       case 'press_key': {
         const key = normalizeKey(action.key);
+        if (!CONFIRMATION_KEYS.has(key.toLowerCase())) assertNotConfirmation(window, fresh);
         verb = 'send-keys'; positional = [key]; options = ['--via', 'send-input']; break;
       }
       case 'drag': verb = 'drag'; positional = [point(action.fromX, action.fromY, captured), point(action.toX, action.toY, captured)];
