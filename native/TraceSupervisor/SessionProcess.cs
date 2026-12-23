@@ -98,7 +98,7 @@ internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
         }
         else if (provider == "bridge")
         {
-            var pointer = (args.Length == 7 && args[0] is "click" or "wheel" or "drag") || (args.Length is 8 or 9 && args[0] == "drag") || (args.Length == 5 && args[0] == "keys");
+            var pointer = (args.Length == 7 && args[0] is "click" or "wheel" or "drag") || (args.Length is 8 or 9 && args[0] == "drag") || (args.Length == 8 && args[0] == "click" && args[7].StartsWith("in:", StringComparison.Ordinal)) || (args.Length == 5 && args[0] == "keys");
             if (args.Length == 0 || (!pointer && !new[] { "info", "identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "finditem", "value", "apps", "process", "packaged", "packaged-identities", "activate-package" }.Contains(args[0]))
                 || mutating != (args[0] is "activate" or "invoke" or "setfocus" or "select" or "reveal" or "selecttext" or "finditem" or "value" || pointer)) throw new TraceError("invalid_arguments", "Unsupported source-owned bridge operation or mutation declaration.");
             if (pointer && (!long.TryParse(args[1], out var hwnd) || hwnd <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
