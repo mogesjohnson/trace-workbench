@@ -15,7 +15,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
     // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "value", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "finditem", "value", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -58,7 +58,7 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
             if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
@@ -77,6 +77,9 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
             if (args.Length > 0 && args[0] == "value") { SetElementValue(args); return 0; }
             if (args.Length > 0 && args[0] == "setfocus") { FocusElement(args); return 0; }
+            if (args.Length > 0 && args[0] is "select" or "reveal") { SelectOrReveal(args); return 0; }
+            if (args.Length > 0 && args[0] == "selecttext") { SelectText(args); return 0; }
+            if (args.Length > 0 && args[0] == "finditem") { FindItem(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
             if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
@@ -250,14 +253,25 @@ internal static partial class Program
         if (!IsWindowEnabled(hwnd)) throw new BridgeException("window_blocked", "The selected window is disabled, for example by an owned modal dialog. Select the enabled dialog explicitly.");
     }
 
+    // "ctrl+shift+left": the button is last, the modifiers held around it come first, each at most once.
+    private static (uint Down, int[] Held) Gesture(string token)
+    {
+        var parts = token.Split('+');
+        var down = parts[^1] switch { "left" => 0x0002u, "right" => 0x0008u, "middle" => 0x0020u, _ => 0u };
+        var held = parts[..^1].Select(name => name switch { "ctrl" => 0x11, "shift" => 0x10, "alt" => 0x12, _ => 0 }).ToArray();
+        if (down == 0 || held.Contains(0) || held.Distinct().Count() != held.Length) throw new BridgeException("invalid_arguments", "Unsupported pointer button or modifiers.");
+        return (down, held);
+    }
     private static Input[] PointerInputs(string verb, string first, string second)
     {
         Input Event(uint flags, int data = 0) => new() { Type = 0, Mouse = new MouseInput { Flags = flags, MouseData = unchecked((uint)data) } };
-        if (verb == "click" && int.TryParse(second, out var count) && count is 1 or 2
-            && first is "left" or "right" or "middle" && (count == 1 || first == "left"))
+        if (verb == "click" && first == "none" && second == "0") return []; // Hover: the cursor is placed, nothing is pressed.
+        if (verb == "click" && int.TryParse(second, out var count) && count is >= 1 and <= 3)
         {
-            var down = first == "left" ? 0x0002u : first == "right" ? 0x0008u : 0x0020u;
-            return Enumerable.Range(0, count).SelectMany(_ => new[] { Event(down), Event(down << 1) }).ToArray();
+            var (down, held) = Gesture(first);
+            if (count == 1 || down == 0x0002)
+                return held.Select(vk => KeyInput(vk, 0, 0)).Concat(Enumerable.Range(0, count).SelectMany(_ => new[] { Event(down), Event(down << 1) }))
+                    .Concat(held.Reverse().Select(vk => KeyInput(vk, 0, 2))).ToArray();
         }
         if (verb == "wheel" && int.TryParse(first, out var dx) && int.TryParse(second, out var dy)
             && dx is >= -2400 and <= 2400 && dy is >= -2400 and <= 2400 && dx % 120 == 0 && dy % 120 == 0 && (dx != 0 || dy != 0))
@@ -271,7 +285,7 @@ internal static partial class Program
     }
     private static void Pointer(string[] args)
     {
-        if (args.Length != 7 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
+        if ((args.Length != 7 && !(args.Length is 8 or 9 && args[0] == "drag")) || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
             || !int.TryParse(args[3], out var x) || !int.TryParse(args[4], out var y))
             throw new BridgeException("invalid_arguments", "Pointer operation requires HWND PID physicalX physicalY and two bounded gesture arguments.");
         var drag = args[0] == "drag";
@@ -279,6 +293,8 @@ internal static partial class Program
         if (drag && (!int.TryParse(args[5], out toX) || !int.TryParse(args[6], out toY)))
             throw new BridgeException("invalid_arguments", "Drag requires physical end coordinates.");
         var inputs = drag ? [] : PointerInputs(args[0], args[5], args[6]);
+        var (button, modifiers) = Gesture(args.Length >= 8 ? args[7] : "left");
+        var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()
@@ -289,6 +305,8 @@ internal static partial class Program
                 throw new BridgeException("invalid_coordinates", "Pointer must remain inside the exact target window.");
             if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
+            if (path.Any(point => point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom))
+                throw new BridgeException("invalid_coordinates", "Every drag point must be inside the exact target window.");
             var hit = WindowFromPoint(new Point { X = x, Y = y });
             if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", $"Another window covers the requested point{Cover(hit, rect)}. Move it, or use an action without the pointer: invoke, set_value, or accessibility_action focus and then keys.");
         }
@@ -296,40 +314,80 @@ internal static partial class Program
         if (!SetCursorPos(x, y) || !GetCursorPos(out var cursor) || cursor.X != x || cursor.Y != y)
             throw new BridgeException("pointer_not_positioned", "Windows did not position the cursor at the requested physical point.");
         Ready();
-        if (drag) { Drag(hwnd, pid, x, y, toX, toY); return; }
+        if (drag) { Drag(hwnd, pid, x, y, [.. path, new Point { X = toX, Y = toY }], button, modifiers); return; }
+        if (inputs.Length == 0) { Hover(raw, pid, x, y); return; }
         // One insertion batches both axes or the complete native down/up double-click sequence.
         // Partial insertion is uncertain; the supervising owner balances the declared button after exit.
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length)
             throw new BridgeException("input_rejected", "Windows accepted only part or none of the pointer sequence.");
         Write(new { hwnd = raw.ToString(), pid, performed = true, operation = args[0], inputEvents = inputs.Length, method = "public-win32-sendinput" });
     }
-    // The pinned engine's gesture, press, 20 moves and release, with shorter rests: 25 ms before and after
-    // the press, 5 ms between moves, 40 ms over the end. Windows' timer runs at 15.6 ms unless asked for 1.
-    private static void Drag(nint hwnd, uint pid, int x, int y, int toX, int toY)
+    private const int HoverMoves = 4;
+    // Placing the cursor is not enough: File Explorer shows its tips only after real move events. One pixel
+    // aside and back, twice, all inside the window; the cursor ends on the exact point.
+    private static void Hover(long raw, uint pid, int x, int y)
     {
-        void Mouse(uint flags, int px = 0, int py = 0)
+        var hwnd = new nint(raw);
+        var aside = GetWindowRect(hwnd, out var rect) && x + 1 < rect.Right ? x + 1 : x - 1;
+        for (var i = 0; i < HoverMoves; i++)
         {
-            Input[] one = [new() { Type = 0, Mouse = new MouseInput { X = px, Y = py, Flags = flags } }];
-            if (SendInput(1, one, Marshal.SizeOf<Input>()) != 1) throw new BridgeException("input_rejected", "Windows did not accept the complete drag.");
+            if (SendInput(1, [MoveInput(i % 2 == 0 ? aside : x, y)], Marshal.SizeOf<Input>()) != 1) throw new BridgeException("input_rejected", "Windows did not accept the hover.");
+            Thread.Sleep(10);
         }
+        if (!SetCursorPos(x, y)) throw new BridgeException("pointer_not_positioned", "Windows did not position the cursor at the requested physical point.");
+        Write(new { hwnd = raw.ToString(), pid, performed = true, operation = "click", inputEvents = HoverMoves, method = "public-win32-sendinput" });
+    }
+    private static Input MoveInput(int px, int py)
+    {
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
         int Scale(int value, int origin, int size) => Math.Clamp((int)Math.Round((value - origin) * 65535.0 / Math.Max(size - 1, 1)), 0, 65535);
-        void Move(int px, int py) => Mouse(0xC001 /* MOVE | VIRTUALDESK | ABSOLUTE */, Scale(px, left, width), Scale(py, top, height));
+        return new() { Type = 0, Mouse = new MouseInput { X = Scale(px, left, width), Y = Scale(py, top, height), Flags = 0xC001 /* MOVE | VIRTUALDESK | ABSOLUTE */ } };
+    }
+    // The pinned engine's gesture, press, 20 moves and release, with shorter rests: 25 ms before and after
+    // the press, 5 ms between moves, 40 ms over the end. Windows' timer runs at 15.6 ms unless asked for 1.
+    // "x,y;x,y": 1 to 32 physical points between the start and the end of a drag.
+    private static Point[] PathPoints(string value)
+    {
+        var points = value.Split(';').Select(item => item.Split(',')).Select(pair => pair.Length == 2 && int.TryParse(pair[0], out var x) && int.TryParse(pair[1], out var y)
+            ? new Point { X = x, Y = y } : throw new BridgeException("invalid_arguments", "Drag path points must be physical x,y pairs.")).ToArray();
+        return points.Length <= 32 ? points : throw new BridgeException("invalid_arguments", "A drag path holds at most 32 points.");
+    }
+    // A straight drag moves in 20 steps; a path shares them out, with at least 4 for each leg.
+    private static void Drag(nint hwnd, uint pid, int x, int y, Point[] stops, uint button, int[] modifiers)
+    {
+        var steps = Math.Max(4, (20 + stops.Length - 1) / stops.Length);
+        void Hold(uint flags)
+        {
+            if (modifiers.Length == 0) return;
+            var keys = modifiers.Select(vk => KeyInput(vk, 0, flags)).ToArray();
+            if (SendInput((uint)keys.Length, keys, Marshal.SizeOf<Input>()) != keys.Length) throw new BridgeException("input_rejected", "Windows did not accept the complete drag.");
+        }
+        void Send(Input input)
+        {
+            if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1) throw new BridgeException("input_rejected", "Windows did not accept the complete drag.");
+        }
+        void Mouse(uint flags) => Send(new() { Type = 0, Mouse = new MouseInput { Flags = flags } });
+        void Move(int px, int py) => Send(MoveInput(px, py));
         TimeBeginPeriod(1);
         Move(x, y); Thread.Sleep(25);
-        Mouse(0x0002);
         try
         {
+            Hold(0);
+            Mouse(button);
             Thread.Sleep(25);
-            for (var i = 1; i <= 20; i++)
+            foreach (var stop in stops)
             {
-                Move(x + (int)Math.Round((toX - x) * (i / 20.0)), y + (int)Math.Round((toY - y) * (i / 20.0)));
-                Thread.Sleep(5);
+                for (var i = 1; i <= steps; i++)
+                {
+                    Move(x + (int)Math.Round((stop.X - x) * (i / (double)steps)), y + (int)Math.Round((stop.Y - y) * (i / (double)steps)));
+                    Thread.Sleep(5);
+                }
+                (x, y) = (stop.X, stop.Y);
             }
             Thread.Sleep(40);
         }
-        finally { Mouse(0x0004); TimeEndPeriod(1); }
-        Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 23, method = "public-win32-sendinput" });
+        finally { try { Mouse(button << 1); } finally { Hold(2); TimeEndPeriod(1); } }
+        Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 3 + steps * stops.Length + 2 * modifiers.Length, method = "public-win32-sendinput" });
     }
 
     private static readonly Dictionary<string, int> NamedKeys = new()
@@ -434,11 +492,15 @@ internal static partial class Program
             var events = PointerInputs("click", pair.Item1, "1");
             Require(events.Length == 2 && events[0].Mouse.Flags == pair.Item2 && events[1].Mouse.Flags == pair.Item2 * 2);
         }
+        Require(PointerInputs("click", "none", "0").Length == 0 && PointerInputs("click", "left", "3").Length == 6);
+        // Modifiers go down before the button and come up after it, in reverse order.
+        var held = PointerInputs("click", "ctrl+shift+left", "1");
+        Require(held.Select(e => e.Type).SequenceEqual(new uint[] { 1, 1, 0, 0, 1, 1 }) && held.Where(e => e.Type == 1).Select(e => (e.Mouse.X, e.Mouse.Y)).SequenceEqual(new[] { (0x11, 0), (0x10, 0), (0x10, 2), (0x11, 2) }));
         Require(PointerInputs("click", "left", "2").Select(e => e.Mouse.Flags).SequenceEqual(new uint[] { 2, 4, 2, 4 }));
         var wheel = PointerInputs("wheel", "-120", "240");
         Require(wheel.Length == 2 && wheel[0].Mouse.Flags == 0x0800 && unchecked((int)wheel[0].Mouse.MouseData) == -240
             && wheel[1].Mouse.Flags == 0x1000 && unchecked((int)wheel[1].Mouse.MouseData) == -120);
-        foreach (var invalid in new[] { ("click", "middle", "2"), ("click", "left", "3"), ("wheel", "1", "0"), ("wheel", "0", "0"), ("wheel", "2520", "0") })
+        foreach (var invalid in new[] { ("click", "middle", "2"), ("click", "left", "4"), ("click", "left", "0"), ("click", "none", "1"), ("click", "ctrl", "1"), ("click", "ctrl+ctrl+left", "1"), ("click", "win+left", "1"), ("click", "ctrl+right", "2"), ("wheel", "1", "0"), ("wheel", "0", "0"), ("wheel", "2520", "0") })
         {
             var rejected = false;
             try { PointerInputs(invalid.Item1, invalid.Item2, invalid.Item3); } catch (BridgeException) { rejected = true; }

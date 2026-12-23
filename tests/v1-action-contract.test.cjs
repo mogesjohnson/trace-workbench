@@ -12,7 +12,7 @@ const observation = { bounds: { width: 10, height: 10 }, elements: [{ id: 'enabl
 const reject = action => assert.throws(() => parseAction(action), error => error.details?.outcome === 'not_dispatched');
 
 test('static contract enforces bounded text, identifiers, keys and wheel increments', () => {
-  assert.deepEqual(LIMITS, { text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120 });
+  assert.deepEqual(LIMITS, { text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120, hoverMs: 2000, pathPoints: 30, findText: 1024, occurrence: 100 });
   assert.equal(typeof KEY_PATTERN, 'string');
   for (const text of ['x', 'x'.repeat(8192)]) assert.deepEqual(parseAction({ type: 'type_text', text }), { type: 'type_text', text });
   for (const text of ['', 'x'.repeat(8193), 'a\0b']) reject({ type: 'type_text', text });

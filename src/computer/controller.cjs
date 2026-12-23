@@ -182,14 +182,15 @@ function sequenceChange(action, before, fresh, last, cover) {
     const was = (before.elements ?? []).filter(item => item.id === action.elementId), now = (fresh.elements ?? []).filter(item => item.id === action.elementId);
     if (was.length !== 1 || now.length !== 1 || !same(was[0], now[0])) return stop('sequence_element_changed', 'The control for the next step is gone, renamed or no longer unique.');
   }
-  const points = action.type === 'drag' ? [[action.fromX, action.fromY], [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
+  const points = action.type === 'drag' ? [[action.fromX, action.fromY], ...(action.path ?? []).map(({ x, y }) => [x, y]), [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
   if (points.length) {
     if (!sameRect(before.bounds, fresh.bounds)) return stop('sequence_window_moved', 'The window moved or changed size, so the position no longer fits.');
-    for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   }
   // An open menu takes the next click even beside it, so this holds for a click on a control too.
+  // Before the check of the control there: a menu over the point changes that as well, and the menu is the reason.
   const aimed = sequencePoints(action, fresh);
   if (aimed.length && popupsChanged(before, fresh, aimed)) return stop('sequence_popup_changed', 'A menu or popup opened, or closed over the target of the next step. Observe before using the pointer.');
+  for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   // What lies on top at the place the pointer will go, read before the first input and again now. The
   // tree alone cannot tell: a menu drawn inside the window covers buttons that stay in the tree.
   if (cover?.before.every(Boolean) && cover.now) {
@@ -203,10 +204,17 @@ function sequenceChange(action, before, fresh, last, cover) {
 }
 // Where a step puts the pointer, in window-local pixels: its positions, or the middle of the control it clicks.
 function sequencePoints(action, observation) {
-  if (action.type === 'drag') return [[action.fromX, action.fromY], [action.toX, action.toY]];
+  if (action.type === 'drag') return [[action.fromX, action.fromY], ...(action.path ?? []).map(({ x, y }) => [x, y]), [action.toX, action.toY]];
   if (action.x !== undefined) return [[action.x, action.y]];
-  const box = action.type === 'click' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
+  const box = action.type === 'click' || action.type === 'hover' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
   return box ? [[Math.round(box.x + box.width / 2) - observation.bounds.x, Math.round(box.y + box.height / 2) - observation.bounds.y]] : [];
+}
+// The text field a plain click was aimed at, when the next step types: its focus can arrive a moment
+// after the click (Firefox, first click into a page), and a look in between names the old control.
+function clickedField(action, observation) {
+  if (action.type !== 'click' || (action.button ?? 'left') !== 'left') return undefined;
+  const item = action.elementId === undefined ? elementAt(observation, action.x, action.y) : observation.elements?.find(element => element.id === action.elementId);
+  return item && item.enabled !== false && ['Edit', 'ComboBox'].includes(item.controlType) ? item.id : undefined;
 }
 // Smallest onscreen element that contains a window-local point.
 function elementAt(observation, x, y) {
@@ -435,7 +443,7 @@ function createComputerController(options = {}) {
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -448,6 +456,11 @@ function createComputerController(options = {}) {
       }
       // Typed text the control does not show is unknown, but the act still returns the fresh
       // observation so the control can be read and the next action is authorized without another observe.
+      // The caller has never seen a far item, so its id in the fresh observation is named here.
+      if (nativeResult?.item) {
+        const { name, controlType } = nativeResult.item, now = (fresh.elements ?? []).filter(item => item.name === name && item.controlType === controlType && !item.offscreen);
+        if (now.length === 1) nativeResult = { ...nativeResult, item: { ...nativeResult.item, elementId: now[0].id } };
+      }
       const missing = checked.type === 'type_text' && nativeResult?.textDelivery?.status === 'missing' ? textShortfall(nativeResult.textDelivery, checked.text.length) : undefined;
       if (missing) nativeResult = (({ textDelivery, ...rest }) => rest)(nativeResult);
       await record(session, missing ? { type: 'action_unknown', actionId, errorCode: 'text_not_delivered', observationId: fresh.observationId }
@@ -567,21 +580,21 @@ function createComputerController(options = {}) {
     // No typed text, values, screenshots, or full window inventory in the journal.
     await fs.appendFile(path.join(session.directory, 'events.jsonl'), `${JSON.stringify({ at: new Date(now()).toISOString(), sessionId: session.id, ...event })}\n`);
   }
-  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false, known } = {}) {
+  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false, known, awaitFocus } = {}) {
     // A valid selective read revokes input authority even if readiness/capture fails.
     if (mode !== 'full') session.observation = null;
     const metrics = createObservationMetrics({ clock: options.metricsClock,
       sample: observedBefore ? 'later-controller-attempt' : 'first-controller-attempt' });
     observedBefore = true;
     return metrics.run(async () => {
-      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages, known));
+      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages, known, awaitFocus));
       // Stage timings are diagnostics, so they are returned only on request.
       if (reportMetrics) result.metrics = metrics.snapshot();
       if (session.observation?.id === result.observationId) session.observation.snapshot.metrics = reportMetrics;
       return result;
     });
   }
-  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false, known) {
+  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false, known, awaitFocus) {
     signal = markedSignal(signal);
     await lease.assert(session.id);
     await measure('identity', () => currentWindow(session, signal, mode === 'screenshot'));
@@ -597,7 +610,7 @@ function createComputerController(options = {}) {
       ...(mode === 'screenshot' ? { visualOnly: true } : {}),
       ...(includeOffscreen ? { includeOffscreen: true } : {}),
       ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
-      ...(known === undefined ? {} : { known }),
+      ...(known === undefined ? {} : { known }), ...(awaitFocus === undefined ? {} : { awaitFocus }),
       ...(related ? { related: true } : {}), ...(relatedPrefix ? { relatedImagePrefix: relatedPrefix } : {}),
       ...(documentElementId === undefined ? {} : { documentElementId }) }));
     if (relatedPrefix && snapshot.relatedWindows?.available === true) relatedImageList = await readRelatedImages(snapshot.relatedWindows.windows, relatedPrefix);

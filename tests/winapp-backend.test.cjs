@@ -261,6 +261,30 @@ test('coordinate input uses exact DWM capture origin rather than invisible UIA r
   assert.deepEqual(calls.at(-1).args.slice(-2), ['159,270', '159,270']);
 });
 
+test('a UIA root smaller than the DWM frame (Firefox) keeps the frame as origin, one beside it is refused', async () => {
+  const run = frame => {
+    const { backend, calls } = mock(args => ['bounds', 'activate'].includes(args[0]) ? { hwnd: '1234', pid: 456, frameBounds: frame, windowBounds: rect, foreground: true, minimized: false } : undefined);
+    const observation = canonical();
+    observation.bounds = frame; observation.window.bounds = frame; observation.frameBounds = frame;
+    return backend.act({ window, observation, action: { type: 'click', x: 50, y: 70 } }).then(() => calls.at(-1).args.slice(-2));
+  };
+  assert.deepEqual(await run({ x: rect.x - 2, y: rect.y, width: rect.width + 4, height: rect.height + 2 }), [`${rect.x + 48},${rect.y + 70}`, `${rect.x + 48},${rect.y + 70}`]);
+  await assert.rejects(run({ x: rect.x + rect.width, y: rect.y, width: 300, height: 400 }), { code: 'coordinate_space' });
+});
+
+test('a look after a click on a field waits for the late focus, and only for a while', async () => {
+  const observe = async (arrives, awaitFocus) => {
+    let reads = 0;
+    const { backend } = mock(args => args[1] === 'get-focused' ? { hasFocus: true, element: ++reads >= arrives ? { selector: 'calculate', name: 'Calculate', type: 'Button' } : { selector: root().selector, name: 'TRACE fixture', type: 'Window' } } : undefined);
+    const state = await backend.observe({ window, includeScreenshot: false, ...(awaitFocus ? { awaitFocus } : {}) });
+    return [state.focused.elementId, reads];
+  };
+  assert.deepEqual(await observe(3, 'calculate'), ['calculate', 3]);
+  assert.deepEqual(await observe(3), [root().selector, 1]);
+  const [where, reads] = await observe(Infinity, 'calculate');
+  assert.equal(where, root().selector); assert.ok(reads > 1);
+});
+
 test('keyboard dispatch requires focus in exact selected window and unchanged focused element', async () => {
   const noFocus = mock(args => args[1] === 'get-focused' ? { hasFocus: false } : undefined);
   await assert.rejects(noFocus.backend.act({ window, observation: canonical(), action: { type: 'type_text', text: 'hello' } }), { code: 'focus_not_acquired' });

@@ -325,6 +325,132 @@ internal static partial class Program
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = "setfocus" });
     }
 
+    // Selects one observed item without opening it, or lets it scroll itself into view. No pointer.
+    private static void SelectOrReveal(string[] args)
+    {
+        var (hwnd, pid) = UiaTarget(args, 6);
+        var select = args[0] == "select";
+        IUIAutomationSelectionItemPattern? item = null;
+        var call = Uia<Action>(() =>
+        {
+            var element = Exact(hwnd, pid, args).Element;
+            if (select) return (item = element.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern) is { } choice ? choice.Select : throw NotServed("The element cannot be selected.");
+            return element.GetCurrentPattern(10017) is IUIAutomationScrollItemPattern scroll ? scroll.ScrollIntoView : throw NotServed("The element cannot scroll into view.");
+        });
+        GuardEnabled(hwnd, pid);
+        try { call(); }
+        catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for {args[0]}; the effect is unknown."); }
+        bool? selected = null;
+        try { if (item is not null) selected = item.CurrentIsSelected != 0; } catch (Exception) { }
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = args[0], selected });
+    }
+
+    // Finds one item of a list by its exact name, also one a virtual list has not built yet, brings it into
+    // view and on request selects it. [6] the name, [7] show or select. No pointer; nothing is opened.
+    private static void FindItem(string[] args)
+    {
+        var (hwnd, pid) = UiaTarget(args, 8);
+        if (args[6].Length is 0 or > 1024 || args[6].Contains('\0') || args[7] is not ("show" or "select")) throw new BridgeException("invalid_arguments", "The item name or the operation exceeds its bound.");
+        var item = Uia(() =>
+        {
+            if (Exact(hwnd, pid, args).Element.GetCurrentPattern(10019) is not IUIAutomationItemContainerPattern list) throw NotServed("The element cannot look up its items.");
+            var found = list.FindItemByProperty(null, UiaName, args[6]) ?? throw new BridgeException("item_not_found", "The list holds no item with exactly this name.");
+            if (list.FindItemByProperty(found, UiaName, args[6]) is not null) throw new BridgeException("item_ambiguous", "The list holds this name more than once.");
+            return found;
+        });
+        GuardEnabled(hwnd, pid);
+        IUIAutomationSelectionItemPattern? choice = null;
+        UiaNode node;
+        try
+        {
+            // An item outside the built part offers only Realize; its other patterns exist after it.
+            if (item.GetCurrentPattern(10020) is IUIAutomationVirtualizedItemPattern far) far.Realize();
+            (item.GetCurrentPattern(10017) as IUIAutomationScrollItemPattern)?.ScrollIntoView();
+            if (args[7] == "select") { choice = item.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern; choice?.Select(); }
+            node = ReadNode(item.BuildUpdatedCache(NodeCache(ScopeElement)) ?? throw new InvalidOperationException());
+        }
+        catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for the item; the effect is unknown."); }
+        bool? selected = null;
+        try { if (choice is not null) selected = choice.CurrentIsSelected != 0; } catch (Exception) { }
+        if (args[7] == "select" && choice is null) selected = false;
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "ItemContainerPattern", performed = true, operation = "finditem",
+            item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected } });
+    }
+
+    // Whether the text lies in view inside its control. A browser works out the places of text only once it is
+    // asked, so an empty first answer is asked again for a moment; text out of view stays empty or outside.
+    private static bool Shown(IUIAutomationTextRange range, IUIAutomationElement control)
+    {
+        if (control.BuildUpdatedCache(UiaCache(ScopeElement, UiaBounds))?.GetCachedPropertyValueEx(UiaBounds, 1) is not double[] { Length: 4 } box) return false;
+        for (var i = 0; i < 10; i++)
+        {
+            if (i > 0) Thread.Sleep(10);
+            if (range.GetBoundingRectangles() is not { Length: >= 4 } at) continue;
+            return at[0] >= box[0] - 1 && at[1] >= box[1] - 1 && at[0] < box[0] + box[2] && at[1] + at[3] <= box[1] + box[3] + 1;
+        }
+        return false;
+    }
+
+    private static IUIAutomationElement? FocusableAround(IUIAutomationElement element)
+    {
+        const int focusable = 30009; // UIA_IsKeyboardFocusablePropertyId
+        var walker = Automation.RawViewWalker;
+        IUIAutomationElement? current = element;
+        for (var depth = 0; current is not null && depth < 64; depth++, current = walker.GetParentElement(current))
+            if (current.BuildUpdatedCache(UiaCache(ScopeElement, focusable))?.GetCachedPropertyValueEx(focusable, 1) is true) return current;
+        return null;
+    }
+
+    // Selects text by its words in one observed control: [6] the text, [7] which match from 1, or 0 when it
+    // must occur exactly once. The control takes the focus first, so a key after it acts on the selection.
+    private static void SelectText(string[] args)
+    {
+        var (hwnd, pid) = UiaTarget(args, 8);
+        if (args[6].Length is 0 or > 1024 || args[6].Contains('\0') || !int.TryParse(args[7], out var wanted) || wanted is < 0 or > 100) throw new BridgeException("invalid_arguments", "The text or its number exceeds its bound.");
+        var (element, pattern, range) = Uia(() =>
+        {
+            var found = Exact(hwnd, pid, args).Element;
+            if (found.BuildUpdatedCache(UiaCache(ScopeElement, UiaPassword))?.GetCachedPropertyValueEx(UiaPassword, 1) is not false) throw NotServed("A password field is never read.");
+            if (found.GetCurrentPattern(10014) is not IUIAutomationTextPattern text || text.SupportedTextSelection == 0) throw NotServed("The element offers no text selection.");
+            var rest = text.DocumentRange;
+            IUIAutomationTextRange? match = null;
+            for (var number = 1; number <= Math.Max(wanted, 2); number++)
+            {
+                if (rest.FindText(args[6], 0, 0) is not { } next)
+                {
+                    if (wanted == 0 && number == 2) break;
+                    throw new BridgeException("text_not_found", number == 1 ? "The control does not hold this text." : $"The control holds this text only {number - 1} times.");
+                }
+                if (wanted == 0 && number == 2) throw new BridgeException("text_ambiguous", "The text occurs more than once: name the occurrence, or give more words.");
+                match = next;
+                if (number == wanted) break;
+                rest.MoveEndpointByRange(0, next, 1); // Start of the rest = end of this match.
+            }
+            return (found, text, match!);
+        });
+        GuardEnabled(hwnd, pid);
+        if (GetForegroundWindow() != hwnd) throw new BridgeException("foreground_not_target", "The target must be in front before its text is selected.");
+        // Plain text on a page takes no focus. The nearest control around it that does (the page) gets it: left in a
+        // field, the focus would keep the field's own selection, and a key after this would act on the field.
+        IUIAutomationElement? around = null;
+        try { around = Uia(() => FocusableAround(element)); around?.SetFocus(); } catch (Exception) { }
+        try { range.Select(); }
+        catch (Exception error) { throw new BridgeException("select_failed", $"The application returned 0x{error.HResult:x8} for the text selection; the effect is unknown."); }
+        try { if (!Shown(range, around ?? element)) range.ScrollIntoView(1); } catch (Exception) { }
+        // Null when it cannot be read back. Some applications apply a selection a moment later, and a browser
+        // keeps it on the page: the text element itself then answers with nothing or an empty selection.
+        IUIAutomationTextPattern? outer = null;
+        try { outer = around?.GetCurrentPattern(10014) as IUIAutomationTextPattern; } catch (Exception) { }
+        bool? matches = null;
+        for (var i = 0; i < 10 && matches != true; i++)
+        {
+            if (i > 0) Thread.Sleep(10);
+            foreach (var holder in new[] { pattern, outer })
+                try { if (matches != true && holder?.GetSelection() is { Length: > 0 } now) matches = now.GetElement(0).GetText(1100) == args[6]; } catch (Exception) { }
+        }
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "TextPattern", performed = true, operation = "selecttext", selectionMatches = matches });
+    }
+
     // Writes one value through ValuePattern. A control without it, or a read-only one, is left to the
     // engine, which knows more patterns and gives its own refusal. The reply never repeats the value.
     private static void SetElementValue(string[] args)
@@ -538,7 +664,16 @@ internal static partial class Program
         int CurrentIsReadOnly { get; }
     }
     [ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IUIAutomationSelectionItemPattern { void Select(); }
+    private interface IUIAutomationSelectionItemPattern { void Select(); void AddToSelection(); void RemoveFromSelection(); int CurrentIsSelected { get; } }
+    [ComImport, Guid("b488300f-d015-4f19-9c29-bb595e3645ef"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationScrollItemPattern { void ScrollIntoView(); }
+    [ComImport, Guid("c690fdb2-27a8-423c-812d-429773c9084e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationItemContainerPattern
+    {
+        IUIAutomationElement? FindItemByProperty(IUIAutomationElement? startAfter, int property, [MarshalAs(UnmanagedType.Struct)] object value);
+    }
+    [ComImport, Guid("6ba3d7a6-04cf-4f11-8793-a8d1cde9969f"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationVirtualizedItemPattern { void Realize(); }
     [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationExpandCollapsePattern { void Expand(); }
     [ComImport, Guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -555,7 +690,14 @@ internal static partial class Program
     [ComImport, Guid("a543cc6a-f4ae-494b-8239-c814481187a8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationTextRange
     {
-        void Clone(); void Compare(); void CompareEndpoints(); void ExpandToEnclosingUnit(); void FindAttribute(); void FindText(); void GetAttributeValue(); void GetBoundingRectangles(); void GetEnclosingElement();
+        void Clone(); void Compare(); void CompareEndpoints(); void ExpandToEnclosingUnit(); void FindAttribute();
+        IUIAutomationTextRange? FindText([MarshalAs(UnmanagedType.BStr)] string text, int backward, int ignoreCase);
+        void GetAttributeValue();
+        [return: MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_R8)] double[]? GetBoundingRectangles();
+        void GetEnclosingElement();
         [return: MarshalAs(UnmanagedType.BStr)] string GetText(int maxLength);
+        void Move(); void MoveEndpointByUnit();
+        void MoveEndpointByRange(int endpoint, IUIAutomationTextRange target, int targetEndpoint);
+        void Select(); void AddToSelection(); void RemoveFromSelection(); void ScrollIntoView(int alignToTop);
     }
 }

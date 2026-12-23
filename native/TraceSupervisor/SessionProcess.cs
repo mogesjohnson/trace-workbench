@@ -64,6 +64,14 @@ internal sealed class ProviderSpec(string path, string sha256) : IDisposable
 
 internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
 {
+    // Every key a "ctrl+shift+left" gesture can leave down: the button, and each modifier (Expand adds its left and right code).
+    internal static int[] Gesture(string token)
+    {
+        var parts = token.Split('+');
+        if (parts[..^1].Distinct().Count() != parts.Length - 1) throw new TraceError("invalid_arguments", "A modifier is named twice.");
+        return [MouseButton(parts[^1]), .. parts[..^1].Select(name => name switch
+        { "shift" => 0x10, "ctrl" => 0x11, "alt" => 0x12, _ => throw new TraceError("invalid_arguments", "Unsupported modifier.") })];
+    }
     internal static int MouseButton(string button) => button switch
     { "left" => 1, "right" => 2, "middle" => 4, _ => throw new TraceError("invalid_arguments", "Unsupported click button.") };
     public static InputDeclaration For(string provider, string[] args, int[] extra, bool mutating)
@@ -90,9 +98,9 @@ internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
         }
         else if (provider == "bridge")
         {
-            var pointer = (args.Length == 7 && args[0] is "click" or "wheel" or "drag") || (args.Length == 5 && args[0] == "keys");
-            if (args.Length == 0 || (!pointer && !new[] { "info", "identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "value", "apps", "process", "packaged", "packaged-identities", "activate-package" }.Contains(args[0]))
-                || mutating != (args[0] is "activate" or "invoke" or "setfocus" or "value" || pointer)) throw new TraceError("invalid_arguments", "Unsupported source-owned bridge operation or mutation declaration.");
+            var pointer = (args.Length == 7 && args[0] is "click" or "wheel" or "drag") || (args.Length is 8 or 9 && args[0] == "drag") || (args.Length == 5 && args[0] == "keys");
+            if (args.Length == 0 || (!pointer && !new[] { "info", "identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "finditem", "value", "apps", "process", "packaged", "packaged-identities", "activate-package" }.Contains(args[0]))
+                || mutating != (args[0] is "activate" or "invoke" or "setfocus" or "select" or "reveal" or "selecttext" or "finditem" or "value" || pointer)) throw new TraceError("invalid_arguments", "Unsupported source-owned bridge operation or mutation declaration.");
             if (pointer && (!long.TryParse(args[1], out var hwnd) || hwnd <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
                 || (args[0] == "keys" ? args[3] is not ("text" or "chord") || args[4].Length is 0 or > 8192 : !int.TryParse(args[3], out _) || !int.TryParse(args[4], out _)))) throw new TraceError("invalid_arguments", "Pointer target and physical coordinates are invalid.");
             if (pointer && args[0] == "wheel" && (!int.TryParse(args[5], out var dx) || !int.TryParse(args[6], out var dy)
@@ -101,7 +109,7 @@ internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
             if (args[0] == "drag")
             {
                 if (!int.TryParse(args[5], out _) || !int.TryParse(args[6], out _)) throw new TraceError("invalid_arguments", "Drag end coordinates are invalid.");
-                keys.Add(1);
+                keys.UnionWith(Gesture(args.Length >= 8 ? args[7] : "left"));
             }
             if (args[0] == "keys")
             {
@@ -111,8 +119,10 @@ internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
             }
             if (pointer && args[0] == "click")
             {
-                if (args[6] is not ("1" or "2") || (args[6] == "2" && args[5] != "left")) throw new TraceError("invalid_arguments", "Unsupported click count.");
-                keys.Add(MouseButton(args[5]));
+                if (args[5] == "none" && args[6] == "0") return new([.. keys], [.. unicode]); // Hover presses nothing.
+                var held = Gesture(args[5]);
+                if (args[6] is not ("1" or "2" or "3") || (args[6] != "1" && held[0] != 1)) throw new TraceError("invalid_arguments", "Unsupported click count.");
+                keys.UnionWith(held);
             }
         }
         else if (provider == "controlled")

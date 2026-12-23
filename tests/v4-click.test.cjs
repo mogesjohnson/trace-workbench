@@ -29,7 +29,8 @@ function fixture() {
 test('extended click forms validate before provider activity and preserve legacy defaults', () => {
   for (const action of [{ type: 'click', x: 0, y: 0 }, { type: 'click', elementId: 'button', button: 'middle' },
     { type: 'click', x: 1, y: 2, button: 'right' }, { type: 'click', x: 1, y: 2, count: 2 }]) assert.deepEqual(parseAction(action), action);
-  for (const extra of [{ button: 'secondary' }, { count: 0 }, { count: 3 }, { button: 'middle', count: 2 }]) {
+  for (const extra of [{ button: 'secondary' }, { count: 0 }, { count: 4 }, { button: 'middle', count: 2 }, { button: 'right', count: 3 },
+    { modifiers: [] }, { modifiers: ['ctrl', 'ctrl'] }, { modifiers: ['win'] }, { modifiers: 'ctrl' }]) {
     assert.throws(() => parseAction({ type: 'click', x: 1, y: 2, ...extra }), error => error.details?.outcome === 'not_dispatched');
   }
 });
@@ -46,6 +47,33 @@ test('point and element variants use supervised bridge with exact button/count a
   const plain = fixture(); await plain.act({ type: 'click', x: 3, y: 4 });
   assert.deepEqual(plain.calls.find(c => c.args[0] === 'click').args, ['click', '123', '7', '103', '204', 'left', '1']);
   assert.equal(plain.calls.some(c => c.verb), false);
+});
+test('modifiers, triple clicks, hover and drag gestures reach the bridge as one declared gesture', async () => {
+  for (const [action, verb, tail, events] of [
+    [{ type: 'click', x: 3, y: 4, modifiers: ['ctrl', 'shift'] }, 'click', ['103', '204', 'ctrl+shift+left', '1'], 6],
+    [{ type: 'click', elementId: 'button', count: 3 }, 'click', ['130', '230', 'left', '3'], 6],
+    [{ type: 'hover', elementId: 'button', ms: 0 }, 'click', ['130', '230', 'none', '0'], 4],
+    [{ type: 'drag', fromX: 3, fromY: 4, toX: 5, toY: 6 }, 'drag', ['103', '204', '105', '206'], 23],
+    [{ type: 'drag', fromX: 3, fromY: 4, toX: 5, toY: 6, modifiers: ['ctrl'], button: 'right' }, 'drag', ['103', '204', '105', '206', 'ctrl+right'], 25]]) {
+    for (const wrong of [0, 1]) {
+      const f = fixture(), run = f.backend.supervisor.run; f.control.events = events + wrong;
+      f.backend.supervisor.run = async (provider, args, options) => {
+        const reply = await run(provider, args, options); if (args[0] !== 'drag') return reply;
+        return { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), performed: true, operation: 'drag', inputEvents: events + wrong }) };
+      };
+      if (wrong) { await assert.rejects(f.act(action), error => error.details?.outcome === 'unknown'); continue; }
+      await f.act(action);
+      assert.deepEqual(f.calls.filter(c => c.args[0] === verb).map(c => c.args.slice(3)), [tail]);
+    }
+  }
+  for (const bad of [{ type: 'hover' }, { type: 'hover', x: 1, y: 2, ms: 2001 }, { type: 'hover', x: 1, y: 2, elementId: 'button' }, { type: 'drag', fromX: 1, fromY: 1, toX: 2, toY: 2, modifiers: ['meta'] }]) {
+    assert.throws(() => parseAction(bad), error => error.details?.outcome === 'not_dispatched');
+  }
+  const loose = fixture(); loose.backend.supervisor.ready = false;
+  for (const action of [{ type: 'hover', x: 3, y: 4 }, { type: 'drag', fromX: 3, fromY: 4, toX: 5, toY: 6, modifiers: ['ctrl'] }]) {
+    await assert.rejects(loose.act(action), error => error.code === 'supervision_required');
+  }
+  assert.equal(loose.calls.some(c => ['click', 'drag'].includes(c.verb ?? c.args[0])), false);
 });
 test('unsupervised variants fail before activation; partial/malformed receipts remain unknown without replay', async () => {
   const f = fixture(); f.backend.supervisor = null;
@@ -77,4 +105,18 @@ test('legacy descriptors remain compatible but cannot acquire invented extended 
   assert.equal((await provider.doctor()).ready, true);
   assert.equal(provider.constraints.nativeSupport.actions.click.variants, undefined);
   const invalid = actionSupport(); invalid.actions.click.variants.doubleButton = 'right'; assert.equal(compatibleSupport(invalid), false);
+});
+
+test('a hover rests until a tip opens or changes, at most ms', async () => {
+  const tip = (windowId, name) => ({ windowId, bounds: { x: 1, y: 2, width: 3, height: 4 }, uia: { available: true, name } });
+  const time = async (replies, ms) => {
+    const f = fixture(); let reads = 0; f.backend.relatedWindows = async () => replies[Math.min(reads++, replies.length - 1)];
+    const start = performance.now(); await f.backend.hoverRest({ id: '1' }, ms); return { ms: performance.now() - start, reads };
+  };
+  const list = (...windows) => ({ available: true, windows });
+  assert.ok((await time([list(), list(), list(tip('7', 'a'))], 2000)).ms < 1000);
+  assert.ok((await time([list(tip('7', 'a')), list(tip('7', 'b'))], 2000)).ms < 1000);
+  // A tip that was there already, one that closes, and an unreadable list do not end the rest early.
+  for (const replies of [[list(tip('7', 'a'))], [list(tip('7', 'a')), list()], [{ available: false, code: 'x' }]]) assert.ok((await time(replies, 200)).ms >= 195);
+  assert.equal((await time([list()], 0)).reads, 0);
 });
