@@ -76,3 +76,77 @@ At source `593e309`, [four owned-fixture observations](../evidence/v2-observatio
 The two earlier precondition stops remain [blocked evidence](../evidence/v2-observation-profile/blocked-2026-10-31.json). After explicit renewed owner readiness, one preparatory fixture activation established foreground for the completed run. No accepted desktop workflow was repeated.
 
 For 1.1.0, retain the remaining independent controller/backend status and identity checks. Provider time dominates this small sample, but inclusive aggregate spans do not isolate status or startup savings, nor prove a safe shared receipt lifetime. Additional consolidation needs a separate freshness design and targeted measurement. These four observations close the diagnostic selection gate; they are not comparative speedup, isolated helper-startup, cold/warm or model-latency evidence.
+
+## Helper start cost, 22 December 2026
+
+One Calculator window, one PC, .NET 10, caller-side times of the controller (no MCP transport, no model time). Every act starts 15 helper processes in sequence, so the cost per start dominates. The supervisor added 15 to 20 ms per start: a hidden console host that stayed in the job after the helper ended, and a 10 ms poll that Windows rounds up to 15.6 ms. Helpers now start without a console, the supervisor waits on the process handle, and the window bridge skips loading culture data (`InvariantGlobalization`).
+
+| Step | Before (3 runs) | After (5 runs) |
+| --- | --- | --- |
+| act `invoke`, summary | 1489 to 1567 ms | 1146 to 1175 ms |
+| observe, full image | 1162 to 1285 ms | 923 to 1024 ms |
+| observe, no image | 868 to 869 ms | 653 to 665 ms |
+
+The job, suspended start, durable identity, integrity check and every identity guard are unchanged. Dropping the identity read before activation would save about 65 ms more; it was tried and put back, because it would bring a replaced window to the front before refusing. Running UIA reads in parallel is no option: five at once took 2.1 s instead of 0.08 s each.
+
+## Resident window bridge, 22 December 2026
+
+The supervisor starts the window bridge once per session (`TraceWindowBridge serve`) and sends it one JSON argument array per line. Served verbs: identity, identities, bounds, activate, document, capture, related, hit. Pointer input, release, package calls and every `winapp` call keep a process of their own. The start is unchanged (pinned file, suspended, own kill-on-close job, exact identity); each request still passes the file check, the cancellation gate, the deadline and, for activation, the durable intent record. A request that is stopped or late ends the helper with its job; the next request starts a new one.
+
+Calculator, one PC, caller-side times of the controller, 5 rounds, old and new build run one after the other:
+
+| Step | Old median (range) | New median (range) |
+| --- | --- | --- |
+| act `invoke`, summary | 1143 ms (1139 to 1175) | 515 ms (509 to 530) |
+| observe, full image | 932 ms (914 to 944) | 540 ms (526 to 563) |
+| observe, no image | 607 ms (585 to 614) | 277 ms (276 to 362) |
+
+A bridge call costs about 4 ms instead of 66 ms. What is left is `winapp`: inspect about 119 ms (2 per observe, 3 per act), screenshot 261 ms, invoke 93 ms, get-focused 58 ms. Checked live: cancel, a killed helper, a closed window, no helper left after close, no recovery pending. The physical stop keys were not pressed on this build. In one run of the old build a refresh ended with `frame_bounds_unavailable`; cause unknown, not seen again.
+
+The suite reports 20 failures when TEMP is a short 8.3 path, because real-path checks see a redirected folder. With the long path in TEMP and TMP: 833 pass, 0 fail, 7 not run.
+
+## Resident UI Automation, 22 December 2026
+
+While a native session is ready, the resident bridge also reads the control tree, the root bounds, the focused element and the window picture, and performs `invoke` (`native/TraceWindowBridge/Uia.cs`; verbs `tree`, `root`, `focus`, `capture`, `invoke`). A tree is one cached UI Automation request instead of several calls per element. Ids follow the pinned engine's rule, because its click, value and scroll commands resolve the same ids. When the bridge refuses before any effect (`uia_not_served`, `capture_blank`, `capture_failed`), the engine is asked as before; every other failure ends the step. Scoped reads, ancestor chains, clicks, keys, values and named accessibility actions still use the engine.
+
+Calculator, one PC, 7 rounds, caller-side times of the controller. The two older columns are the sections above, measured with 5 rounds earlier the same evening:
+
+| Step | One process per call | Resident bridge | Resident UI Automation (range) |
+| --- | --- | --- | --- |
+| act `invoke`, summary | 1143 ms | 515 ms | 108 ms (107 to 125) |
+| observe, full image | 932 ms | 540 ms | 59 ms (55 to 107) |
+| observe, no image | 607 ms | 277 ms | 41 ms (39 to 186) |
+
+Compared with the engine on open windows, depth 8 and 32: Calculator 54 nodes, Settings 8, Windows Terminal 23, Notepad 76 equal in 16 fields per node. File Explorer (209 and 146 nodes) differed in the expand state of 2 or 3 tree items on the first read of a new window and was equal on the next; a change in the window between the two reads is the likely cause, not proven. Pictures have the same size and content; only the 1 to 2 pixel window frame differs. All 7 timed presses reached Calculator exactly once.
+
+`invoke` differs from the engine in two ways: it uses only the first pattern the element offers and tries no other after a failure (`invoke_failed`, outcome unknown), and it does not take the engine's own cross-process desktop turn. Not checked on this build: the physical stop keys, and a helper killed during an invoke.
+
+With the display off, Windows suspends Store applications and no window is in front; Calculator then shows only its title bar, and sessions stop with `foreground_unavailable`.
+
+## Input through the resident bridge (2026-12-22, evening)
+
+One PC, caller-side times of the controller, median ms. Old: the build before clicks, keys, wheel and drag moved into the bridge. Calculator, 5 rounds; every result was read from the display.
+
+| Action | old | new |
+|---|---|---|
+| click on an element | 402 | 77 |
+| click at a point | 755 | 76 |
+| invoke | 104 | 90 |
+| press_key | refused | 81 |
+| type_text (3 characters) | refused | 102 |
+| observe with picture | 57 | 48 |
+
+`press_key` and `type_text` were refused in every Store app (`focus_not_acquired`): the focused control belongs to the hosted process, not to the frame window. The bridge now accepts it only inside a `Windows.UI.Core.CoreWindow` that is a child of that exact `ApplicationFrameWindow`.
+
+The WinForms fixture (tests/fixtures/computer-app), 3 rounds, all 21 effects read from its receipt; no key or button stayed down:
+
+| Action | old | bridge input | and one tree request |
+|---|---|---|---|
+| click on an element | 911 | 661 | 355 |
+| click at a point | 1299 | 655 | 353 |
+| press_key | 793 | 660 | 353 |
+| type_text (23 characters) | 1147 | 1034 | 702 |
+| wheel | 949 | 664 | 358 |
+| drag | 1311 | 1133 | 836 |
+
+Known cost: once a document read has run (the text check around typing), each later tree read of this window takes about 150 ms instead of 47. Without typing, clicks there take about 150 ms. The tree after the change equals the engine's in Calculator (54 nodes) and Windows Terminal (23), depth 8 and 32.

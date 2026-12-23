@@ -12,9 +12,11 @@ function fixture(){
   const state={control,duplicate:false,blocked:false,invokeError:false};
   const backend=new WinappBackend({run:async()=>{throw Error('No unsupervised calls');},supervisor:{ready:true,async run(provider,args,options){
     calls.push({provider,args,options});let value;
-    if(provider==='bridge')value={hwnd:'1234',pid:456,frameBounds:rect,windowBounds:rect,minimized:false,enabled:!state.blocked,foreground:true};
+    const tree={hwnd:'1234',pid:456,windows:[{hwnd:1234,coordinateSpace:'physical-screen-pixels',elements:[{selector:'root',type:'Window',...rect,children:[{...control},...(state.duplicate?[{...control}]:[])]}]}]};
+    if(provider==='bridge'&&args[0]==='tree')value=tree;
+    else if(provider==='bridge')value={hwnd:'1234',pid:456,frameBounds:rect,windowBounds:rect,minimized:false,enabled:!state.blocked,foreground:true};
     else if(args[1]==='status')value={hwnd:1234,processId:456,processName:'fixture',coordinateSpace:'physical-screen-pixels'};
-    else if(args[1]==='inspect')value={windows:[{hwnd:1234,coordinateSpace:'physical-screen-pixels',elements:[{selector:'root',type:'Window',...rect,children:[{...control},...(state.duplicate?[{...control}]:[])]}]}]};
+    else if(args[1]==='inspect')value=tree;
     else {assert.equal(args[1],'invoke');if(state.invokeError)throw new BackendError('unsupported_pattern','Pattern changed after admission.');value={hwnd:1234};}
     return {stdout:JSON.stringify(value),stderr:'',exitCode:0};
   }}});

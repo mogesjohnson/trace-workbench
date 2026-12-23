@@ -532,3 +532,67 @@ test(`set_value still dispatches to an Edit 1001 ${label}`, async () => {
   assert.equal(result.performed, true);
   assert.equal(calls.at(-1).args[1], 'set-value');
 });
+
+// Windows' own confirmation boxes, as read live on 2026-12-22: the confirming button has the focus.
+const box = (className, children) => ({ windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ ...root(), className, children }] }] });
+const boxButton = (name, selector) => ({ ...element, name, selector, className: 'Button' });
+const answers = [boxButton('Continue', 'calculate'), boxButton('Skip', 'skip'), boxButton('Cancel', 'cancel')];
+const explorer = { ...window, processName: 'explorer' };
+async function actOn(tree, action, target = explorer) {
+  const { backend, calls } = mock(args => args[1] === 'inspect' ? tree
+    : args[1] === 'status' ? { ...status(), processName: target.processName }
+    : args[1] === 'get-focused' ? { hasFocus: true, element: { selector: 'calculate', name: tree.windows[0].elements[0].children[0].name, type: 'Button' } } : undefined);
+  const observation = canonical();
+  observation.window = { ...target };
+  observation.elements = tree.windows[0].elements[0].children.map(item => ({ id: item.selector, name: item.name, controlType: item.type, enabled: true, offscreen: false, bounds: { x: item.x, y: item.y, width: item.width, height: item.height } }));
+  let error, result;
+  try { result = await backend.act({ window: target, observation, action }); } catch (caught) { error = caught; }
+  return { result, error, sent: calls.filter(call => ['send-keys', 'invoke', 'click', 'drag'].includes(call.args[1])).length };
+}
+
+test('a Windows confirmation box takes no text and no confirming key; its buttons and escape still work', async () => {
+  for (const className of ['#32770', 'OperationStatusWindow']) {
+    for (const action of [{ type: 'type_text', text: 'C:' }, { type: 'press_key', key: 'enter' }, { type: 'press_key', key: 'space' }, { type: 'press_key', key: 'alt+c' }]) {
+      const { error, sent } = await actOn(box(className, answers), action);
+      assert.equal(error?.code, 'confirmation_box', `${className} ${JSON.stringify(action)}`);
+      assert.equal(error.details.outcome, 'not_dispatched');
+      assert.equal(sent, 0);
+    }
+    for (const action of [{ type: 'press_key', key: 'escape' }, { type: 'press_key', key: 'tab' }, { type: 'invoke', elementId: 'cancel' }, { type: 'invoke', elementId: 'calculate' }]) {
+      const { result, error, sent } = await actOn(box(className, answers), action);
+      assert.equal(result?.performed, true, `${className} ${JSON.stringify(action)} ${error?.message}`);
+      assert.equal(sent, 1);
+    }
+  }
+});
+
+test('the Run box, a plain message, tabs and other applications keep their Enter key', async () => {
+  const enter = { type: 'press_key', key: 'enter' };
+  const ok = [boxButton('OK', 'calculate')];
+  const others = [
+    [box('#32770', [...answers, { ...element, name: 'Open:', selector: 'field', type: 'Edit' }]), explorer],
+    [box('#32770', [...answers, { ...element, name: 'General', selector: 'tabs', type: 'Tab' }]), explorer],
+    [box('#32770', ok), explorer], [box('CabinetWClass', answers), explorer], [box('#32770', answers), window],
+  ];
+  for (const [tree, target] of others) assert.equal((await actOn(tree, enter, target)).result?.performed, true);
+});
+
+test('a GetDIBits capture failure is repeated once, any other failure and a second one are not', async () => {
+  for (const [failures, message, shots, passes] of [[1, 'GetDIBits failed while capturing screen pixels.', 2, true], [2, 'GetDIBits failed while capturing screen pixels.', 2, false], [1, 'Other failure.', 1, false]]) {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-capture-retry-'));
+    try {
+      const screenshotPath = path.join(directory, 'frame.png');
+      let taken = 0;
+      const { backend } = mock(async args => {
+        if (args[1] !== 'screenshot') return undefined;
+        if (++taken <= failures) throw new BackendError('internal_error', message);
+        await fs.writeFile(screenshotPath, fakePng());
+        return { hwnd: 1234, processId: 456, filePath: screenshotPath, width: 300, height: 400 };
+      });
+      const observed = backend.observe({ window, screenshotPath });
+      if (passes) assert.equal((await observed).screenshot.path, screenshotPath);
+      else await assert.rejects(observed, { code: 'internal_error' });
+      assert.equal(taken, shots, message);
+    } finally { await fs.rm(directory, { recursive: true, force: true }); }
+  }
+});

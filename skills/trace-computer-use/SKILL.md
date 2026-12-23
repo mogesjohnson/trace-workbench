@@ -24,6 +24,13 @@ Read [operation-and-recovery.md](references/operation-and-recovery.md) before na
 5. Read the act result and verify the step's declared effect. Use the fresh `observationId` for the next action only when the returned evidence grounds it. Observe again when more evidence is needed. Successful input establishes delivery. Current application state or an independently inspected artifact establishes progress.
 6. Call `trace_computer_close_session` when finished, unable to continue, before a provider switch or separate target session, and before long analysis or waits. This releases the lease while leaving the application open. Rediscover and observe when resuming.
 
+## Input facts
+
+- A click, drag start or wheel on a point that any other window covers is refused as `target_occluded` with `not_dispatched`. Move or close the covering window, or use the keyboard; nothing was pressed.
+- `foreground_not_target` or `foreground_elevated` on a window that Windows ranks above this session (run as administrator, or a program with `uiAccess`) is final for this session: Windows drops the click. Say so and let the person act there. Do not look for a way around it.
+- Typing and keys work in Store apps such as Calculator and Settings. A digit row or short text in one `type_text` replaces many button clicks.
+- Clicks, keys, wheel and typing cost about 0.1 s each and a drag about 0.6 s; the model turn between two actions costs far more. Choose the action that needs the fewest turns.
+
 ## Keep responses small
 
 Start at `accessibilityDepth: 2`. When `accessibility.truncated` hides a needed control, try a known region with `rootElementId` at depth 2–3 before deepening the whole window. Use `interactiveOnly` for lean scoped reads of controls, documents and valued text. The action and its refresh reuse depth, scope and filter.

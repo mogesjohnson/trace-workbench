@@ -40,7 +40,12 @@ function duplicateGroup(element, keptParent) {
   return element.type === 'Group' && keptParent?.type === 'Group' && typeof element.name === 'string' && element.name !== ''
     && element.name === keptParent.name && ['expanded', 'collapsed'].includes(element.expandState) && element.expandState === keptParent.expandState;
 }
-const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+
+// Bridge answers given before any effect, for which the pinned engine is asked instead.
+const ENGINE_FALLBACK = new Set(['uia_not_served', 'input_not_served', 'capture_blank', 'capture_failed']);
+// Refusals the bridge's pointer verbs give only before their first input event.
+const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked']);
 
 class BackendError extends Error {
   constructor(code, message, details = {}) {
@@ -52,6 +57,20 @@ class BackendError extends Error {
 }
 
 function fail(code, message, details) { throw new BackendError(code, message, details); }
+// Windows' own confirmation boxes ("Destination Folder Access Denied", "Replace or Skip Files") open with the
+// focus on the button that says yes, so typed text or Enter confirms them unread. Answer one with a click or
+// invoke on the button itself. File Explorer's other dialogs have a field or tabs, or a single button.
+const CONFIRMATION_KEYS = new Set(['escape', 'esc', 'tab', 'shift+tab']);
+function confirmationBox(window, { rootClassName: className, rootElementId, elements = [] }) {
+  if (className === 'OperationStatusWindow') return true;
+  if (className !== '#32770' || String(window.processName).toLowerCase().replace(/\.exe$/, '') !== 'explorer') return false;
+  // A scoped read sees only part of the box, so there the missing field or tab decides alone.
+  return (rootElementId !== undefined || elements.filter(element => element.controlType === 'Button' && element.className === 'Button').length >= 2)
+    && !elements.some(element => ['Edit', 'ComboBox', 'Tab'].includes(element.controlType));
+}
+function assertNotConfirmation(window, state) {
+  if (confirmationBox(window, state)) fail('confirmation_box', 'Windows is asking for a confirmation, and its confirming button has the focus. Text and Enter are not sent to it. Read the box, then click the button you mean (escape cancels).', { outcome: 'not_dispatched' });
+}
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
 function id(value) {
   const str = String(value);
@@ -347,18 +366,28 @@ class WinappBackend {
     return parseJson(result.stdout, result.stderr, result.exitCode);
   }
   async bridge(verb, window, signal, parameters = []) {
-    const pointer = verb === 'click' || verb === 'wheel';
+    const pointer = ['click', 'wheel', 'drag', 'keys'].includes(verb);
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
-      ? this.supervisor.run('bridge', args, { signal, timeoutMs: 10000, mutating })
+      ? this.supervisor.run('bridge', args, { signal, timeoutMs: verb === 'keys' ? 15000 : 10000, mutating })
       : this.run(this.bridgePath, args, { signal, timeoutMs: 10000 }));
     const parsed = parseJson(result.stdout, result.stderr, result.exitCode);
     if (!standalone && (parsed.hwnd !== window.id || parsed.pid !== window.pid)) fail('window_identity_changed', 'Window bridge returned a different HWND/PID.');
     return parsed;
+  }
+  // A verb the resident bridge answers for the pinned engine, or null when the engine has to be asked:
+  // without a ready native session, or when the bridge refused before any effect.
+  async served(verb, window, signal, parameters = []) {
+    if (!this.supervisor?.ready) return null;
+    try { return await this.bridge(verb, window, signal, parameters); }
+    catch (error) {
+      if (!signal?.aborted && error instanceof BackendError && ENGINE_FALLBACK.has(error.code)) return null;
+      throw error;
+    }
   }
   // Context only: a failed or malformed read leaves the observation intact and says why the list
   // is missing. Cancellation still propagates.
@@ -505,7 +534,8 @@ class WinappBackend {
   async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false } = {}) {
     const scoped = rootElementId !== undefined;
     const read = async (args, missing) => {
-      const result = await this.command('inspect', ['-w', id(window.id), ...args], signal);
+      const result = (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
+        ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
       return entry;
@@ -568,7 +598,7 @@ class WinappBackend {
       active.delete(element);
     };
     for (const element of starts) visit(element);
-    return { bounds: bounds(root), rootSelector: selector(root.selector), elements: flat, hierarchy,
+    return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
       ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
@@ -632,7 +662,7 @@ class WinappBackend {
   // With `state`, an unresolved focus outside the inspected depth is completed with its ancestor
   // chain and bound again. The unique-binding rule is unchanged.
   async focused(window, signal, elements, state) {
-    const result = await this.command('get-focused', ['-w', window.id], signal);
+    const result = await this.served('focus', window, signal) ?? await this.command('get-focused', ['-w', window.id], signal);
     if (typeof result.hasFocus !== 'boolean') fail('invalid_native_response', 'Invalid focused-element envelope.');
     if (!result.hasFocus) return { available: true, hasFocus: false, provenance: 'winapp-get-focused' };
     const native = result.element ?? {};
@@ -787,7 +817,19 @@ class WinappBackend {
     // frame. A PrintWindow fallback with different bounds is rejected by the exact dimension check.
     let size;
     if (includeScreenshot) {
-      const screenshot = await measure('capture', () => this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal));
+      const shoot = () => measure('capture', async () => {
+        const served = await this.served('capture', window, signal, [screenshotPath]);
+        if (served) { count('captureRequests'); return { ...served, processId: served.pid }; }
+        return this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal);
+      });
+      let screenshot;
+      // winapp's GetDIBits fails now and then on a window that captures fine a moment later. A read-only
+      // capture is repeated once; the checks around it still bracket the picture that is used.
+      try { screenshot = await shoot(); }
+      catch (error) {
+        if (signal?.aborted || error.code !== 'internal_error' || !/GetDIBits/.test(error.message)) throw error;
+        screenshot = await shoot();
+      }
       if (String(screenshot.hwnd) !== window.id || screenshot.processId !== window.pid || path.resolve(screenshot.filePath || '') !== path.resolve(screenshotPath) || screenshot.windows?.length > 1) fail('invalid_screenshot', 'Screenshot provenance does not match the selected window.');
       const png = await measure('backendPngRead', () => readPngHeader(screenshotPath));
       count('backendPngRead', png.length);
@@ -800,7 +842,7 @@ class WinappBackend {
     const documentRead = documentElementId === undefined ? undefined
       : await measure('document', () => this.readDocument(window, signal, state.elements, documentElementId));
     const current = await measure('identity', () => this.identity(window, signal));
-    const after = await measure('uia', () => this.inspect(window, signal, 1));
+    const after = await measure('uia', async () => await this.served('root', window, signal) ?? this.inspect(window, signal, 1));
     const afterGeometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     if (!sameBounds(state.bounds, after.bounds) || !sameBounds(bounds(geometry.frameBounds), bounds(afterGeometry.frameBounds)) || !sameBounds(bounds(geometry.windowBounds), bounds(afterGeometry.windowBounds))) fail('window_moved', 'Window moved during observation; request a fresh observation.');
     let focused;
@@ -848,7 +890,9 @@ class WinappBackend {
       return selector(elementId);
     };
     // Screen points where winapp will press or wheel; checked against the window's own popups before dispatch.
-    let verb, positional = [], options = [], transport, pointerArgs, hitPoints = [];
+    let verb, positional = [], options = [], transport, pointerArgs, keyArgs, hitPoints = [];
+    // With a ready native session the resident bridge sends the input itself; without one winapp does.
+    const resident = this.supervisor?.ready === true;
     const center = rect => ({ x: Math.floor(rect.x + rect.width / 2), y: Math.floor(rect.y + rect.height / 2) });
     const screen = (x, y) => ({ x: captured.x + x, y: captured.y + y });
     switch (action.type) {
@@ -876,14 +920,18 @@ class WinappBackend {
           verb = 'click'; positional = [choose(action.elementId)];
           const rect = fresh.elements.find(item => item.id === action.elementId)?.bounds;
           if (rect) hitPoints = [center(rect)];
+          if (resident && rect) pointerArgs = [String(hitPoints[0].x), String(hitPoints[0].y), 'left', '1'];
         }
         else {
           const p = point(action.x, action.y, captured); hitPoints = [screen(action.x, action.y)];
           // The public drag command documents same-point, zero-hold button down/up gestures.
           verb = 'drag'; positional = [p, p]; options = ['--hold-ms', '0']; transport = 'same-point-button-down-up';
+          if (resident) { verb = 'click'; pointerArgs = [...p.split(','), 'left', '1']; }
         }
+        if (pointerArgs) transport = 'supervised-public-win32';
         break;
       case 'type_text':
+        assertNotConfirmation(window, fresh);
         if (action.expectedFocusElementId !== undefined) {
           if (observation.focused?.available !== true || observation.focused.hasFocus !== true
             || observation.focused.elementId !== action.expectedFocusElementId) {
@@ -891,13 +939,15 @@ class WinappBackend {
           }
           choose(action.expectedFocusElementId);
         }
-        verb = 'send-keys'; positional = [action.text]; options = ['--via', 'send-input', '--verbatim']; break;
+        verb = 'send-keys'; positional = [action.text]; options = ['--via', 'send-input', '--verbatim']; keyArgs = ['text', action.text]; break;
       case 'press_key': {
         const key = normalizeKey(action.key);
-        verb = 'send-keys'; positional = [key]; options = ['--via', 'send-input']; break;
+        if (!CONFIRMATION_KEYS.has(key.toLowerCase())) assertNotConfirmation(window, fresh);
+        verb = 'send-keys'; positional = [key]; options = ['--via', 'send-input']; keyArgs = ['chord', key.toLowerCase()]; break;
       }
       case 'drag': verb = 'drag'; positional = [point(action.fromX, action.fromY, captured), point(action.toX, action.toY, captured)];
-        hitPoints = [screen(action.fromX, action.fromY), screen(action.toX, action.toY)]; break;
+        hitPoints = [screen(action.fromX, action.fromY), screen(action.toX, action.toY)];
+        if (resident) { pointerArgs = positional.flatMap(item => item.split(',')); transport = 'supervised-public-win32'; } break;
       case 'scroll': {
         if (pointWheel) {
           pointerArgs = [...point(action.x, action.y, captured).split(','), String(action.deltaX), String(action.deltaY)];
@@ -908,7 +958,8 @@ class WinappBackend {
         const candidates = fresh.elements.filter(element => element.enabled && !element.offscreen && element.bounds && physicalX >= element.bounds.x && physicalY >= element.bounds.y && physicalX < element.bounds.x + element.bounds.width && physicalY < element.bounds.y + element.bounds.height).sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height);
         if (!candidates.length) fail('unsupported_action', 'No observed element is available under the wheel position.');
         verb = 'scroll'; positional = [choose(candidates[0].id)]; options = ['--wheel', String(-action.deltaY / 120)]; transport = 'wheel-at-element-center';
-        hitPoints = [center(candidates[0].bounds)]; break;
+        hitPoints = [center(candidates[0].bounds)];
+        if (resident) { verb = 'wheel'; pointerArgs = [String(hitPoints[0].x), String(hitPoints[0].y), '0', String(action.deltaY)]; } break;
       }
       case 'invoke': verb = 'invoke'; positional = [choose(action.elementId)]; break;
       case 'accessibility_action': {
@@ -974,9 +1025,13 @@ class WinappBackend {
       }
     }
     progress.primary = true;
-    let result;
+    let result, invokedByBridge = false, typedByBridge = false;
     try {
-      result = pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
+      const target = action.type === 'invoke' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      if (target && target.name.length <= 1024 && !target.name.includes('\0')) result = await this.served('invoke', window, signal, [target.id, target.controlType, target.name]);
+      invokedByBridge = Boolean(result);
+      if (keyArgs) { result = await this.served('keys', window, signal, keyArgs); typedByBridge = Boolean(result); }
+      result ??= pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
         : await this.command(verb, ['-w', window.id, ...options, '--', ...positional], signal);
     } catch (error) {
       // winapp 0.7.1 refuses system-reserved combos (alt+f4, win+<key>, ctrl+alt+del) during
@@ -984,9 +1039,11 @@ class WinappBackend {
       if (verb === 'send-keys' && error.code === 'invalid_arguments' && /^Refusing to synthesize /.test(error.message)) {
         error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       }
+      if (pointerArgs && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       throw error;
     }
-    const expectedEvents = pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1);
+    if (typedByBridge && (result.performed !== true || result.operation !== 'keys')) fail('invalid_native_response', 'Key receipt did not confirm the complete sequence.', { outcome: 'unknown' });
+    const expectedEvents = verb === 'drag' ? 23 : action.type === 'scroll' && !pointWheel ? 1 : pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1);
     if (pointerArgs && (result.performed !== true || result.operation !== verb || result.inputEvents !== expectedEvents)) {
       fail('invalid_native_response', 'Pointer receipt did not confirm the complete sequence.', { outcome: 'unknown' });
     }
@@ -997,7 +1054,7 @@ class WinappBackend {
       : await this.textDelivery(window, signal, fresh.elements, typedTarget, textBefore, action.text);
     // A shortfall (status missing) is returned, not thrown: the controller still refreshes the
     // observation, then reports the act as unknown with text_not_delivered.
-    return { performed: true, type: action.type, engine: pointerArgs ? 'public-win32-sendinput' : 'winapp', version: pointerArgs ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
+    return { performed: true, type: action.type, engine: pointerArgs || typedByBridge ? 'public-win32-sendinput' : invokedByBridge ? 'public-uia' : 'winapp', version: pointerArgs || invokedByBridge || typedByBridge ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
       ...(textDelivery ? { textDelivery } : {}) };
   }
   // The focused control's text, or undefined when it cannot be read exactly (no TextPattern, a

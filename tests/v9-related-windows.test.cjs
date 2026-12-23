@@ -195,13 +195,14 @@ test('the act summary shows a popup the action opened, and a full refresh keeps 
 });
 
 // Item 8: winapp presses at screen points without an occlusion check, so TRACE checks first.
-function guarded(hitFor) {
+function guarded(hitFor, refuseClick) {
   const rect = { x: 100, y: 200, width: 300, height: 200 }, target = { id: '123', pid: 7, processName: 'fixture', bounds: rect };
   const element = { id: 'button', enabled: true, name: 'Button', controlType: 'Button', bounds: { x: 110, y: 220, width: 40, height: 20 } };
   const before = () => ({ window: target, bounds: rect, uiaBounds: rect, frameBounds: rect, nativeWindowBounds: rect, elements: [structuredClone(element)] });
   const calls = [];
   const supervisor = { ready: true, async run(provider, args) {
     calls.push({ provider, args });
+    if (args[0] === 'click' && refuseClick) return { stdout: '', stderr: JSON.stringify({ error: { code: refuseClick, message: 'refused' } }), exitCode: 1 };
     const value = args[0] === 'hit' ? { hwnd: '123', pid: 7, method: 'public-win32-hit', ...hitFor(args) }
       : { hwnd: '123', pid: 7, frameBounds: rect, windowBounds: rect, enabled: true, foreground: true, minimized: false,
         ...(args[0] === 'click' ? { performed: true, operation: 'click', inputEvents: 2 } : {}) };
@@ -231,10 +232,17 @@ test('a click, element click, drag or wheel under one of the window\'s own popup
   }
 });
 
-test('another application\'s window over the point is left to activation, as before', async () => {
+test('another application\'s window over the point is refused by the bridge itself, before any input', async () => {
+  // The popup check covers only the window's own popups; the click still goes to the bridge, which decides.
   const f = guarded(coveredWhen(() => true, false));
   await f.act({ type: 'click', x: 3, y: 4 });
-  assert.equal(f.calls.find(call => call.verb)?.verb, 'drag');
+  assert.equal(f.calls.filter(call => call.args?.[0] === 'click').length, 1);
+  for (const [code, outcome] of [['target_occluded', 'not_dispatched'], ['foreground_not_target', 'not_dispatched'], ['invalid_coordinates', 'not_dispatched'], ['input_rejected', 'unknown']]) {
+    const refused = guarded(coveredWhen(() => true, false), code);
+    await assert.rejects(refused.act({ type: 'click', x: 3, y: 4 }), error => error.code === code && error.details.outcome === outcome);
+    assert.equal(refused.calls.filter(call => call.args?.[0] === 'click').length, 1);
+    assert.equal(refused.calls.some(call => call.verb), false, 'a refused click must not be sent by winapp');
+  }
 });
 
 test('a malformed occlusion reply refuses, and bridge pointer input keeps its own check', async () => {
