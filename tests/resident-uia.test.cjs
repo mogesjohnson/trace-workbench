@@ -222,3 +222,20 @@ test('a known control list replaces the tree read only while the root and the fo
   const box = await look({ processName: 'explorer', target: { ...window, processName: 'explorer' }, root: { className: '#32770' }, known: state => ({ ...state, rootClassName: '#32770' }) });
   assert.ok(box.trees >= 1); assert.equal(box.state.elementsReused, undefined);
 });
+// Chromium builds a page's tree only after the first request: that read has no Document at all.
+test('the first look at a Chromium window waits for its page, once, and only there', async () => {
+  const page = { selector: 'page', type: 'Document', x: 10, y: 20, width: 100, height: 80 }, full = { ...page, children: [{ ...button }] };
+  const run = async (className, answers) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let reads = 0;
+    backend.served = async verb => verb !== 'tree' ? null : { windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className, ...rect, children: answers[Math.min(reads++, answers.length - 1)] }] }] };
+    const first = await backend.inspect(window, undefined, 32), after = reads; await backend.inspect(window, undefined, 32);
+    return { ids: first.elements.map(element => element.id), after, second: reads - after };
+  };
+  assert.deepEqual(await run('Chrome_WidgetWin_1', [[], [{ ...page }], [full]]), { ids: ['root', 'page', 'go'], after: 3, second: 1 });
+  assert.deepEqual(await run('Chrome_WidgetWin_1', [[full]]), { ids: ['root', 'page', 'go'], after: 1, second: 1 });
+  assert.deepEqual(await run('Other', [[], [full]]), { ids: ['root'], after: 1, second: 1 });
+  const cut = await run('Chrome_WidgetWin_1', [[{ selector: 'pane', type: 'Pane', ...rect, hasMoreChildren: true }], [full], [full]]);
+  assert.deepEqual([cut.after, cut.second], [1, 1], 'a read cut at its depth does not wait');
+  const none = await run('Chrome_WidgetWin_1', [[]]);
+  assert.ok(none.after > 3 && none.second === 1, 'a window without a page waits once');
+});

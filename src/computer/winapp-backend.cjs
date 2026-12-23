@@ -352,8 +352,14 @@ function deliveredPrefix(before, after, text) {
   return best;
 }
 
+// The outermost pages on screen in a tree of a Chromium window, and whether the read ended above something.
+const pagesOf = node => node?.isOffscreen === true ? [] : node?.type === 'Document' ? [node] : (node?.children ?? []).flatMap(pagesOf);
+const cutShort = node => node?.hasMoreChildren === true || (node?.children ?? []).some(cutShort);
+const pageMissing = node => { const pages = pagesOf(node); return !cutShort(node) && (!pages.length || pages.some(page => !page.children?.length)); };
+const PAGE_WAIT_MS = 600, PAGE_POLL_MS = 25;
 class WinappBackend {
   constructor({ binaryPath = DEFAULT_BINARY, bridgePath = DEFAULT_BRIDGE, indicatorPath = DEFAULT_INDICATOR, run = runProcess, platform = process.platform, arch = process.arch, verify = verifyFiles, verifyBridge = verifyBridgeFiles, verifyIndicator = verifyIndicatorFiles, supervisor } = {}) {
+    this.pagesAsked = new Set();
     this.binaryPath = binaryPath;
     this.bridgePath = bridgePath;
     this.indicatorPath = indicatorPath;
@@ -626,7 +632,20 @@ class WinappBackend {
       try { entry = await read([...deep, '--', selector(rootElementId)]); }
       catch (error) { if (signal?.aborted || !['element_not_found', 'stale_element', 'internal_error'].includes(error.code)) throw error; scopeLost(); }
       if (entry.elements.length !== 1 || entry.elements[0]?.selector !== rootElementId) scopeLost();
-    } else entry = await read(deep, 'Exact target UIA root was not returned.');
+    } else {
+      entry = await read(deep, 'Exact target UIA root was not returned.');
+      // Chromium (Edge, Chrome, Electron) builds a page's tree only once somebody asks: the first read has no
+      // Document at all, a later one has it with its content. Wait for it once per window; a window that
+      // really has no page costs that wait once. A read cut at its depth says nothing about the page.
+      const key = `${window.id}:${window.processCreationTime ?? ''}`;
+      if (/^Chrome_WidgetWin/.test(entry.elements[0]?.className ?? '') && !this.pagesAsked.has(key) && !cutShort(entry.elements[0])) {
+        for (const until = performance.now() + PAGE_WAIT_MS; pageMissing(entry.elements[0]) && performance.now() < until && !signal?.aborted;) {
+          await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
+          entry = await read(deep, 'Exact target UIA root was not returned.');
+        }
+        if (!signal?.aborted) this.pagesAsked.add(key);
+      }
+    }
     const root = (windowEntry ?? entry).elements[0];
     const flat = [], hierarchy = [], active = new WeakSet();
     let visited = 0, kept = 0, offscreenOmitted = 0, filteredOut = 0, truncated = false;
