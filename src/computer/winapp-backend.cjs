@@ -359,6 +359,7 @@ const pagesOf = node => node?.isOffscreen === true ? [] : node?.type === 'Docume
 // and what is on it say so only about 0.2 s later.
 const awayPages = (node, off = false) => node?.type === 'Document' ? (off || node.isOffscreen === true ? [node] : []) : (node?.children ?? []).flatMap(child => awayPages(child, off || node.isOffscreen === true));
 const cutShort = node => node?.hasMoreChildren === true || (node?.children ?? []).some(cutShort);
+const BROWSER = /^(?:Chrome_WidgetWin|MozillaWindowClass$)/;
 const pageMissing = node => { const pages = pagesOf(node); return !cutShort(node) && (!pages.length || pages.some(page => !page.children?.length)); };
 // Firefox's first answer has the page's elements without their names and text, the page's own name included.
 const pageUnnamed = node => node?.className === FIREFOX && pagesOf(node).some(page => !page.name);
@@ -654,7 +655,7 @@ class WinappBackend {
       // has no Document at all (Firefox: an empty one), a later one has it with its content. Wait for it once per window; a window that
       // really has no page costs that wait once. A read cut at its depth says nothing about the page.
       const key = `${window.id}:${window.processCreationTime ?? ''}`;
-      if (/^(?:Chrome_WidgetWin|MozillaWindowClass$)/.test(entry.elements[0]?.className ?? '') && !this.pagesAsked.has(key) && !cutShort(entry.elements[0])) {
+      if (BROWSER.test(entry.elements[0]?.className ?? '') && !this.pagesAsked.has(key) && !cutShort(entry.elements[0])) {
         for (const until = performance.now() + PAGE_WAIT_MS; (pageMissing(entry.elements[0]) || pageUnnamed(entry.elements[0])) && performance.now() < until && !signal?.aborted;) {
           await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
           entry = await read(deep, 'Exact target UIA root was not returned.');
@@ -961,7 +962,8 @@ class WinappBackend {
     }
     // Between two steps of one call, when the next one is a key or text, the control list is only needed
     // to name the focused control. The list the caller already has serves for that; everything else here
-    // is read fresh. Whatever does not fit that list exactly gets the whole read below.
+    // is read fresh. When the next one is a click, the control it is aimed at is read again as well.
+    // Whatever does not fit that list exactly gets the whole read below.
     const reused = known && !restored && rootElementId === undefined ? await measure('uia', () => this.knownState(window, signal, known)) : null;
     const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly, awaitPage: true }));
     geometry = await measure('geometry', () => this.bridge('bounds', window, signal));
@@ -1021,7 +1023,7 @@ class WinappBackend {
         if (again.elementId === chosen.id) { state.elements = elements; state.focusAdded = chosen.id; focused = again; }
       }
     }
-    if (reused && !focused.elementId) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
+    if (reused && !focused.elementId && known.aim === undefined) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
     if (window.processCreationTime !== undefined && afterGeometry.processCreationTime !== window.processCreationTime) fail('window_identity_changed', 'The selected process was replaced.');
     return { ...state, ...(documentRead ? { documentRead } : {}), window: { ...current, bounds: captured }, bounds: captured, uiaBounds: state.bounds, nativeWindowBounds: bounds(geometry.windowBounds), frameBounds: bounds(geometry.frameBounds), ...(Number.isInteger(afterGeometry.dpi) && afterGeometry.dpi > 0 ? { dpi: afterGeometry.dpi } : {}), ...(typeof afterGeometry.dpiAwareness === 'string' ? { dpiAwareness: afterGeometry.dpiAwareness } : {}), focused,
       targetState: { enabled: afterGeometry.enabled, minimized: afterGeometry.minimized, foreground: afterGeometry.foreground, ownerWindowId: afterGeometry.ownerWindowId ?? null, provenance: 'public-win32-dwm' },
@@ -1032,9 +1034,18 @@ class WinappBackend {
   // root moved, changed its class, or can be a confirmation box, which is judged on the whole tree.
   async knownState(window, signal, known) {
     if (known.rootElementId !== undefined || !known.uiaBounds || typeof known.rootClassName !== 'string') return null;
-    const root = await this.served('root', window, signal);
+    const { aim } = known, old = known.elements?.filter(item => item.id === aim) ?? [];
+    // A click can start a page load; only the whole read waits for the new page.
+    if (aim !== undefined && (old.length !== 1 || BROWSER.test(known.rootClassName) || known.elements.some(item => item.controlType === 'Document'))) return null;
+    const root = await this.served('root', window, signal, aim === undefined ? [] : [aim]);
     if (!root || root.className !== known.rootClassName || mayConfirm(window, root.className) || !sameBounds(bounds(root.bounds), known.uiaBounds)) return null;
-    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, focusFollows, ...state } = known;
+    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, focusFollows, aim: aimed, ...state } = known;
+    if (aim !== undefined) {
+      const now = object(root.element) && root.element.selector === aim ? elementItem(root.element) : null;
+      if (!now || now.name !== old[0].name || now.controlType !== old[0].controlType || now.offscreen || !now.bounds) return null;
+      // Its place and state are the current ones: the click goes to where the control is now.
+      state.elements = known.elements.map(item => item === old[0] ? { ...item, ...now } : item);
+    }
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it

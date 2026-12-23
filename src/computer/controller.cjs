@@ -416,7 +416,7 @@ function createComputerController(options = {}) {
     session.window = current; session.observation = null;
     await record(session, { type: 'modal_followed', windowId: current.id, pid: current.pid });
   }
-  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, next) {
+  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, next, aim) {
     if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
     const session = getSession(sessionId);
     signal = markedSignal(signal);
@@ -452,7 +452,7 @@ function createComputerController(options = {}) {
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : focusFollows(next) ? { ...snapshot, focusFollows: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : focusFollows(next) ? { ...snapshot, focusFollows: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : aim !== undefined ? { known: { ...snapshot, aim } } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -543,6 +543,14 @@ function createComputerController(options = {}) {
     };
     const aims = base ? actions.map((action, index) => index ? sequencePoints(action, base) : []) : [];
     const tops = await topmost(aims.flat(), base);
+    const topsOf = index => { const from = aims.slice(0, index).flat().length; return tops?.slice(from, from + aims[index].length); };
+    // The control a click is aimed at, when what lies on top there is known from before the first input.
+    // The look before that click then only needs this one control again, not the whole window.
+    const aimOf = index => {
+      const action = actions[index];
+      if (!['click', 'hover'].includes(action?.type) || !aims[index]?.length || !topsOf(index)?.every(Boolean)) return undefined;
+      return action.elementId ?? elementAt(base, action.x, action.y)?.id;
+    };
     const steps = [];
     let observationId = request.observationId, last;
     for (const [index, action] of actions.entries()) {
@@ -551,13 +559,12 @@ function createComputerController(options = {}) {
       try {
         if (index) {
           const seen = session.observation?.result, points = seen && aims[index]?.length ? sequencePoints(action, seen) : [];
-          const from = aims.slice(0, index).flat().length;
-          const cover = tops && points.length ? { before: tops.slice(from, from + aims[index].length), now: await topmost(points, seen) } : null;
+          const cover = tops && points.length ? { before: topsOf(index), now: await topmost(points, seen) } : null;
           changed = sequenceChange(action, base, seen, last, cover);
           if (changed) throw changed;
         }
         last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base,
-          final ? undefined : actions[index + 1].type);
+          final ? undefined : actions[index + 1].type, aimOf(index + 1));
       } catch (error) {
         if (!index) throw error; // nothing was sent: the same rejection as a single action
         const outcome = error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
