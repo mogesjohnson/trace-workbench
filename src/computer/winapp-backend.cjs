@@ -76,9 +76,12 @@ function fail(code, message, details) { throw new BackendError(code, message, de
 // focus on the button that says yes, so typed text or Enter confirms them unread. Answer one with a click or
 // invoke on the button itself. File Explorer's other dialogs have a field or tabs, or a single button.
 const CONFIRMATION_KEYS = new Set(['escape', 'esc', 'tab', 'shift+tab']);
+// Only these windows can be such a box; what they contain decides, so keys there need the whole tree.
+const mayConfirm = (window, className) => className === 'OperationStatusWindow'
+  || (className === '#32770' && String(window.processName).toLowerCase().replace(/\.exe$/, '') === 'explorer');
 function confirmationBox(window, { rootClassName: className, rootElementId, elements = [] }) {
   if (className === 'OperationStatusWindow') return true;
-  if (className !== '#32770' || String(window.processName).toLowerCase().replace(/\.exe$/, '') !== 'explorer') return false;
+  if (!mayConfirm(window, className)) return false;
   // A scoped read sees only part of the box, so there the missing field or tab decides alone.
   return (rootElementId !== undefined || elements.filter(element => element.controlType === 'Button' && element.className === 'Button').length >= 2)
     && !elements.some(element => ['Edit', 'ComboBox', 'Tab'].includes(element.controlType));
@@ -643,7 +646,7 @@ class WinappBackend {
     const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
     if (elementId && old?.length !== 1) return null;
     const read = await this.served('root', window, signal, elementId ? [elementId] : []);
-    if (!read || typeof read.className !== 'string' || (keys && ['#32770', 'OperationStatusWindow'].includes(read.className))) return null;
+    if (!read || typeof read.className !== 'string' || (keys && mayConfirm(window, read.className))) return null;
     const elements = [];
     if (elementId) {
       const now = object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
@@ -1026,7 +1029,7 @@ class WinappBackend {
       case 'set_value': {
         positional = [choose(action.elementId), action.value];
         if (await this.fileDialogNameBox(window, signal, fresh.elements.find(element => element.id === action.elementId)))
-          fail('unsupported_action', 'The file dialog ignores a File name value set through UI Automation and would save under its previous name. Click the File name box, press ctrl+a and use type_text instead.', { outcome: 'not_dispatched' });
+          fail('unsupported_action', 'The file dialog ignores a File name value set through UI Automation and would save under its previous name. In one call: accessibility_action focus on this box, then ctrl+a and type_text.', { outcome: 'not_dispatched' });
         verb = 'set-value'; break;
       }
       default: fail('unsupported_action', `Unsupported action type: ${action.type}.`);
