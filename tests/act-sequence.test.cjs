@@ -11,17 +11,17 @@ const button = (id, x, extra = {}) => ({ id, name: `Button ${id}`, controlType: 
 const click = elementId => ({ type: 'click', elementId });
 
 // `after(n)` changes what the window shows once n inputs were sent; `fail(n)` makes input n fail.
-async function setup(t, { after = () => ({}), fail = () => null, on } = {}) {
+async function setup(t, { after = () => ({}), fail = () => null, on, seen = () => {} } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-sequence-'));
   const window = { id: '7', pid: 9, processName: 'app', title: 'App' };
   const sent = [], pictures = [];
   const backend = {
     doctor: async () => ({ ready: true }), listWindows: async () => [{ ...window }],
-    observe: async ({ screenshotPath }) => {
+    observe: async ({ screenshotPath, known }) => { const told = seen({ known, inputs: sent.length });
       if (screenshotPath) { pictures.push(sent.length); await fs.copyFile(PNG_FILE, screenshotPath); }
       return { window: { ...window }, bounds: { x: 0, y: 0, width: 200, height: 100 }, depth: 8, elements: [button('a', 0), button('b', 30), button('c', 60)],
         focused: { available: true, hasFocus: true, elementId: 'a' }, targetState: { enabled: true, minimized: false, foreground: true }, relatedWindows: { available: true, windows: [] },
-        ...(screenshotPath ? { screenshot: { path: screenshotPath } } : {}), ...after(sent.length) };
+        ...(screenshotPath ? { screenshot: { path: screenshotPath } } : {}), ...after(sent.length), ...told };
     },
     act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type }; },
     close: async () => {},
@@ -179,4 +179,18 @@ test('the MCP tool takes a full sequence and refuses a malformed step before inp
   assert.equal(bad.isError, true); assert.equal(c.sent.length, 0);
   const full = await call(Array.from({ length: 15 }, (_, i) => i % 2 ? { type: 'click', x: 35, y: 15, button: 'left', count: 1 } : { type: 'drag', fromX: 1, fromY: 11, toX: 31, toY: 12 }));
   assert.equal(full.isError, undefined, JSON.stringify(full.content?.[0])); assert.equal(full.structuredContent.sequence.completed, 16); assert.equal(c.sent.length, 16);
+});
+
+test('the control list is only carried over to a step that is a key or text, and never handed out', async t => {
+  const reads = [], seen = ({ known, inputs }) => { reads.push([inputs, Boolean(known)]); return known ? { elementsReused: true } : {}; };
+  const c = await setup(t, { seen }); reads.length = 0;
+  const done = await c.act(click('a'), [{ type: 'press_key', key: 'ctrl+a' }, { type: 'type_text', text: '12' }, click('b'), click('c')]);
+  assert.equal(done.outcome, 'completed');
+  assert.deepEqual(reads, [[1, true], [2, true], [3, false], [4, false], [5, false]]);
+  // Stopped on a carried-over list: the window is read whole before the caller gets an observation.
+  const s = await setup(t, { seen, after: n => n ? { targetState: { enabled: false, minimized: false, foreground: true } } : {} }); reads.length = 0;
+  const stopped = await s.act(click('a'), [{ type: 'type_text', text: '12' }]);
+  assert.deepEqual([stopped.outcome, stopped.error.code, s.sent.length], ['partial', 'sequence_modal_opened', 1]);
+  assert.deepEqual(reads, [[1, true], [1, false]]);
+  assert.ok(stopped.observationId); assert.ok(stopped.summary);
 });
