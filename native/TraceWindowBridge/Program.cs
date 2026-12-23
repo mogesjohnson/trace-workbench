@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Globalization;
+using System.IO;
 using System.Windows.Automation;
 
 // Public Win32/DWM and managed UIA calls. This bridge reads exact geometry and activates one pinned
@@ -10,7 +11,36 @@ using System.Windows.Automation;
 // The controller admits them only through its job-owning supervisor and declared-input recovery.
 internal static partial class Program
 {
-    private static int Main(string[] args)
+    private static int Main(string[] args) => args.Length == 1 && args[0] == "serve" ? Serve() : Execute(args);
+
+    // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
+    // Only read verbs and activation are served, each with the guards of a single run. Pointer input,
+    // release and package activation keep a process of their own. End of input ends the process.
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit"];
+    private static int Serve()
+    {
+        SetProcessDpiAwarenessContext(new nint(-4));
+        using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+        using var reply = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+        while (input.ReadLine() is { } line)
+        {
+            using var stdout = new StringWriter(CultureInfo.InvariantCulture);
+            using var stderr = new StringWriter(CultureInfo.InvariantCulture);
+            Console.SetOut(stdout); Console.SetError(stderr);
+            var args = JsonSerializer.Deserialize<string[]>(line) ?? [];
+            int exitCode;
+            if (args.Length == 0 || !ServedVerbs.Contains(args[0]))
+            {
+                Console.Error.WriteLine(JsonSerializer.Serialize(new { error = new { code = "invalid_arguments", message = "This operation is not served by the resident bridge." } }));
+                exitCode = 1;
+            }
+            else exitCode = Execute(args);
+            reply.WriteLine(JsonSerializer.Serialize(new { exitCode, stdout = stdout.ToString(), stderr = stderr.ToString() }));
+        }
+        return 0;
+    }
+
+    private static int Execute(string[] args)
     {
         try
         {

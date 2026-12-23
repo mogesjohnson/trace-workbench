@@ -236,8 +236,68 @@ internal sealed class SupervisorSession : IDisposable
         }
     }
 
+    // The window bridge starts once per session and then answers over its private pipe. It is created
+    // like every operation (pinned file, suspended, own kill-on-close job, exact identity), and each
+    // request still passes the file check, the cancellation gate, the deadline and, for activation, the
+    // durable intent record. Only operations that declare no held input come here; a request that is
+    // stopped or late ends the resident with its job, and the next one starts a new one.
+    private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit"];
+    private OperationProcess? resident;
+
+    private bool EndResident(bool kill)
+    {
+        var ending = resident; resident = null;
+        if (ending is null) return true;
+        try { return kill ? ending.KillAndConfirm() : ending.Finish(); }
+        finally { ending.Dispose(); }
+    }
+
+    private async Task<object> RunResident(string id, string[] args, bool mutating, int timeout, CancellationToken cancellation)
+    {
+        RecoveryRecord? record = null;
+        var started = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            providers["bridge"].Verify();
+            if (resident is { Exited: true }) EndResident(true);
+            var fresh = resident is null;
+            resident ??= OperationProcess.Create(providers["bridge"], ["serve"], resident: true);
+            if (mutating)
+            {
+                InputState.EnsureObservable();
+                record = new(1, sessionKey, identity, resident.Identity, [], [], "owned_resident", "operation_pending");
+                RecoveryStore.Write(record);
+            }
+            DispatchGuard.Enter(gate, cancellation, () => stopCode is not null || closing, () =>
+            {
+                dispatchCount++;
+                if (fresh) resident.Resume();
+                started = true;
+            });
+            Json.Write(new { @event = "dispatch", id, pid = resident.Identity.Pid, processCreationTime = resident.Identity.Created.ToString(), inJob = true, dispatchCount });
+            deadline.CancelAfter(timeout);
+            using var reply = JsonDocument.Parse(await resident.Exchange(JsonSerializer.Serialize(args), deadline.Token));
+            var root = reply.RootElement;
+            if (record is not null) { RecoveryStore.Clear(sessionKey); record = null; }
+            return new { id, result = new { stdout = root.GetProperty("stdout").GetString(), stderr = root.GetProperty("stderr").GetString(),
+                exitCode = root.GetProperty("exitCode").GetInt32(), recovery = (object?)null } };
+        }
+        catch (Exception error)
+        {
+            var exited = EndResident(true);
+            var recovery = await FinishInput(record, exited, "operation_failed", id, "bridge");
+            var code = error is TraceError trace ? trace.Code : error is OperationCanceledException
+                ? cancellation.IsCancellationRequested ? stopCode ?? "cancelled" : "native_timeout" : "supervised_operation_failed";
+            if (!exited) Stop("process_exit_unconfirmed");
+            return ErrorEnvelope(id, code, "The supervised operation failed; inspect delivery and cleanup before another action.", recovery, started ? "unknown" : "not_dispatched", (error as TraceError)?.Win32Error);
+        }
+    }
+
     private async Task<object> RunOperation(string id, string provider, string[] args, InputDeclaration input, bool mutating, int timeout, CancellationToken cancellation)
     {
+        if (provider == "bridge" && input.Keys.Length == 0 && ResidentVerbs.Contains(args[0])) return await RunResident(id, args, mutating, timeout, cancellation);
         OperationProcess? child = null;
         RecoveryRecord? record = null;
         var started = false;
@@ -376,6 +436,7 @@ internal sealed class SupervisorSession : IDisposable
         lock (gate) { operationCancellation?.Cancel(); active = operation; }
         try { if (active is not null) await active; }
         catch { /* A fault cannot skip glow teardown. Any persisted input intent remains quarantine. */ }
+        var residentEnded = EndResident(false);
         try
         {
             if (indicator is not null)
@@ -393,6 +454,7 @@ internal sealed class SupervisorSession : IDisposable
             if (lease != 0) { Native.CloseHandle(lease); lease = 0; }
             ReleasePins();
         }
+        if (!residentEnded) throw new TraceError("process_exit_unconfirmed", "The resident window bridge exit could not be confirmed.");
     }
 
     // Closes the deny-write provider handles; an operation never outlives CloseCore's await above.

@@ -88,3 +88,19 @@ One Calculator window, one PC, .NET 10, caller-side times of the controller (no 
 | observe, no image | 868 to 869 ms | 653 to 665 ms |
 
 The job, suspended start, durable identity, integrity check and every identity guard are unchanged. Dropping the identity read before activation would save about 65 ms more; it was tried and put back, because it would bring a replaced window to the front before refusing. Running UIA reads in parallel is no option: five at once took 2.1 s instead of 0.08 s each.
+
+## Resident window bridge, 22 December 2026
+
+The supervisor starts the window bridge once per session (`TraceWindowBridge serve`) and sends it one JSON argument array per line. Served verbs: identity, identities, bounds, activate, document, capture, related, hit. Pointer input, release, package calls and every `winapp` call keep a process of their own. The start is unchanged (pinned file, suspended, own kill-on-close job, exact identity); each request still passes the file check, the cancellation gate, the deadline and, for activation, the durable intent record. A request that is stopped or late ends the helper with its job; the next request starts a new one.
+
+Calculator, one PC, caller-side times of the controller, 5 rounds, old and new build run one after the other:
+
+| Step | Old median (range) | New median (range) |
+| --- | --- | --- |
+| act `invoke`, summary | 1143 ms (1139 to 1175) | 515 ms (509 to 530) |
+| observe, full image | 932 ms (914 to 944) | 540 ms (526 to 563) |
+| observe, no image | 607 ms (585 to 614) | 277 ms (276 to 362) |
+
+A bridge call costs about 4 ms instead of 66 ms. What is left is `winapp`: inspect about 119 ms (2 per observe, 3 per act), screenshot 261 ms, invoke 93 ms, get-focused 58 ms. Checked live: cancel, a killed helper, a closed window, no helper left after close, no recovery pending. The physical stop keys were not pressed on this build. In one run of the old build a refresh ended with `frame_bounds_unavailable`; cause unknown, not seen again.
+
+The suite reports 20 failures when TEMP is a short 8.3 path, because real-path checks see a redirected folder. With the long path in TEMP and TMP: 833 pass, 0 fail, 7 not run.

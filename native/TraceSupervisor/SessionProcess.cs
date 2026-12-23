@@ -132,6 +132,7 @@ internal sealed class OperationProcess : IDisposable
     private nint thread;
     public ProcessIdentity Identity { get; private set; } = null!;
     private StreamReader? output, errors;
+    private StreamWriter? input;
     public Task<string> Output { get; private set; } = Task.FromResult("");
     public Task<string> Errors { get; private set; } = Task.FromResult("");
     public bool Started { get; private set; }
@@ -151,7 +152,7 @@ internal sealed class OperationProcess : IDisposable
         return result.Append('\\', slashes * 2).Append('"').ToString();
     }
 
-    public static OperationProcess Create(ProviderSpec provider, string[] args)
+    public static OperationProcess Create(ProviderSpec provider, string[] args, bool resident = false)
     {
         provider.Verify();
         var owned = new OperationProcess();
@@ -180,6 +181,7 @@ internal sealed class OperationProcess : IDisposable
             using (var process = Process.GetProcessById((int)created.ProcessId)) owned.Identity = ProcessIdentity.Read(process);
             owned.output = new StreamReader(new FileStream(new SafeFileHandle(outRead, true), FileAccess.Read, 4096, false), Encoding.UTF8); outRead = 0;
             owned.errors = new StreamReader(new FileStream(new SafeFileHandle(errRead, true), FileAccess.Read, 4096, false), Encoding.UTF8); errRead = 0;
+            if (resident) { owned.input = new StreamWriter(new FileStream(new SafeFileHandle(inWrite, true), FileAccess.Write, 4096, false), new UTF8Encoding(false)) { AutoFlush = true }; inWrite = 0; }
             return owned;
         }
         catch { owned.Dispose(); throw; }
@@ -198,9 +200,27 @@ internal sealed class OperationProcess : IDisposable
         }
     }
 
+    // One request line, one receipt line. A resident answers in order; the caller sends one at a time.
+    public async Task<string> Exchange(string line, CancellationToken cancellation)
+    {
+        await input!.WriteLineAsync(line.AsMemory(), cancellation);
+        var reply = await output!.ReadLineAsync(cancellation) ?? throw new TraceError("resident_exited", "The resident window bridge ended without a receipt.");
+        return reply.Length <= 4 * 1024 * 1024 ? reply : throw new TraceError("output_limit", "Operation output exceeded its bound.");
+    }
+    // End of input asks the resident to exit; a resident that stays is terminated with its job.
+    public bool Finish(int milliseconds = 1000)
+    {
+        try { input?.Dispose(); } catch (IOException) { }
+        input = null;
+        var clock = Stopwatch.StartNew();
+        while (Started && clock.ElapsedMilliseconds < milliseconds) { if (Drained()) return true; Thread.Sleep(5); }
+        return KillAndConfirm();
+    }
+
     public void Resume()
     {
-        Output = ReadBounded(output!); Errors = ReadBounded(errors!);
+        if (input is null) Output = ReadBounded(output!);
+        Errors = ReadBounded(errors!);
         if (Native.ResumeThread(thread) == uint.MaxValue) throw new TraceError("child_resume_failed", "The owned operation could not resume.");
         Started = true;
         Native.CloseHandle(thread); thread = 0;
@@ -238,6 +258,7 @@ internal sealed class OperationProcess : IDisposable
         if (Job != 0) Native.CloseHandle(Job);
         if (thread != 0) Native.CloseHandle(thread);
         if (Handle != 0) Native.CloseHandle(Handle);
+        try { input?.Dispose(); } catch (IOException) { }
         output?.Dispose(); errors?.Dispose();
         Handle = Job = thread = 0;
     }
