@@ -34,7 +34,7 @@ function safeError(error) {
     if (recovery.button === 'left') result.recovery.button = 'left';
     if (recovery.method === 'public-win32-sendinput') result.recovery.method = recovery.method;
     if (recovery.method === 'declared-sendinput') result.recovery.method = recovery.method;
-    if (['native_drained', 'not_dispatched', 'process_exit_unconfirmed', 'cancelled', 'native_timeout', 'physical_escape', 'parent_exited', 'stdin_eof', 'normal_exit', 'operation_failed', 'input_release_unconfirmed'].includes(recovery.reason)) result.recovery.reason = recovery.reason;
+    if (['native_drained', 'not_dispatched', 'process_exit_unconfirmed', 'cancelled', 'native_timeout', 'physical_escape', 'parent_exited', 'stdin_eof', 'normal_exit', 'operation_failed', 'input_release_unconfirmed', 'owner_exited'].includes(recovery.reason)) result.recovery.reason = recovery.reason;
     if (typeof recovery.code === 'string' && /^[a-z_]{1,64}$/.test(recovery.code)) result.recovery.code = recovery.code;
   }
   if (Array.isArray(error.details?.preparation)) {

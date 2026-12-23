@@ -94,6 +94,19 @@ class NativeSupervisor {
     this.pending.clear();
   }
 
+  // This controller's own owner died without a stop: a button or key may still be down, so do not leave
+  // it to a person. The native apply proves that the owner and its child are gone and that the declared
+  // input is up, or keeps the quarantine. After a reported stop (Escape, for example) nothing is applied.
+  async recoverOwn() {
+    try {
+      const result = await this.recoverImpl('--apply');
+      if (result?.recovered === true && result.recoveryRequired === false) {
+        this.selfRecovered = true;
+        return { attempted: result.alreadyClear !== true, released: true, processExitConfirmed: true, reason: 'owner_exited' };
+      }
+      return { attempted: true, released: false, reason: 'process_exit_unconfirmed', ...(typeof result?.code === 'string' ? { code: result.code } : {}) };
+    } catch { return { attempted: true, released: false, reason: 'process_exit_unconfirmed' }; }
+  }
   async acquire(sessionId) {
     if (this.child) throw failure('desktop_busy', 'This controller already owns a desktop session.');
     await this.verify(this.binaryPath);
@@ -109,8 +122,14 @@ class NativeSupervisor {
     try { child = this.spawnImpl(this.binaryPath, ['session', String(process.pid), created], { detached: true, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, WINAPP_CLI_TELEMETRY_OPTOUT: '1', WINAPP_UI_WORKFLOW_ID: undefined } }); }
     catch { throw failure('supervisor_unavailable', 'Native supervisor could not start.'); }
     this.child = child;
-    this.exit = new Promise(resolve => child.once('close', (code, signal) => {
-      this.lost(failure('supervisor_exited', 'Native owner exited; input requires recovery verification.', { outcome: 'unknown', recovery: { attempted: false, released: false, reason: 'process_exit_unconfirmed' } }));
+    this.exiting = false; this.selfRecovered = false;
+    this.exit = new Promise(resolve => child.once('close', async (code, signal) => {
+      const unexpected = this.ready && !this.stopping && !this.lastStop;
+      this.exiting = true; this.ready = false;
+      const recovery = unexpected ? await this.recoverOwn() : { attempted: false, released: false, reason: 'process_exit_unconfirmed' };
+      this.lost(failure('supervisor_exited', this.selfRecovered
+        ? 'Native owner exited; its held input was released. Close this session, open a new one and observe before acting.'
+        : 'Native owner exited; input requires recovery verification.', { outcome: 'unknown', recovery }));
       resolve({ code, signal });
     }));
     let helloResolve, helloReject;
@@ -232,6 +251,13 @@ class NativeSupervisor {
   async release(sessionId) {
     if (this.releaseErrors.has(sessionId)) return this.releaseAfterRecovery(sessionId);
     if (!this.child || this.owner !== sessionId) return;
+    if (this.exiting) {
+      await this.waitExit(19000).catch(() => {}); // a failure is handled below, as before
+      if (this.selfRecovered) {
+        this.child = null; this.owner = null;
+        return { cleanup: 'confirmed', recoveredAfterExit: true };
+      }
+    }
     this.stopping = true;
     this.ready = false;
     let error;

@@ -2,7 +2,7 @@
   "schema": "trace.skill-bundle/1",
   "name": "trace-computer-use",
   "files": {
-    "SKILL.md": "3888ccbc3753ab0e66c47ceb2b7ca6bcf398c133831da3fbeaebe97ad7729c97",
+    "SKILL.md": "aa992a4118eb0b7dd64f887ec0b90f1fe63d95706e1739e0fab83db670b3d2be",
     "references/acceptance.md": "ec29eb5083b52d30625bb2acdedadd95d0627235fc6d039769f86129fc6583ef",
     "references/operation-and-recovery.md": "4e3c08ff23cf957ca74b078295defe42b45b82d4bcfd8f9e9c6aab4e90eb56d2",
     "references/readiness-routing.md": "1cd56123a908278d71a075ddef35ed2c449c406dce55081626b4d7a92f23eefa"
