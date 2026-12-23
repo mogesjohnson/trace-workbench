@@ -835,7 +835,8 @@ function createComputerController(options = {}) {
     observe({ sessionId, accessibilityDepth, mode, documentElementId, includeOffscreen, screenshot, rootElementId, interactiveOnly, metrics, followModal: follow, relatedImages }, callOptions) {
       return queued(async signal => {
         const session = getSession(sessionId);
-        const depth = validateDepth(accessibilityDepth), checkedMode = validateObservationMode(mode);
+        const checkedMode = validateObservationMode(mode), page = accessibilityDepth === undefined && rootElementId === undefined ? backend.pageDefaults?.(session.window) : null;
+        const depth = validateDepth(accessibilityDepth ?? page?.depth);
         if (documentElementId !== undefined && (checkedMode !== 'accessibility' || typeof documentElementId !== 'string'
           || !documentElementId || documentElementId.length > 512 || documentElementId.startsWith('-') || /[\u0000-\u001f]/.test(documentElementId)))
           throw fail('invalid_document_request', 'documentElementId requires accessibility mode and a valid observed element ID.');
@@ -843,7 +844,7 @@ function createComputerController(options = {}) {
         if (metrics !== undefined && typeof metrics !== 'boolean') throw fail('invalid_observation', 'metrics must be a boolean.');
         if (relatedImages !== undefined && (typeof relatedImages !== 'boolean' || (relatedImages && checkedMode === 'accessibility'))) throw fail('invalid_observation', 'relatedImages must be a boolean and needs full or screenshot mode.');
         const screenshotMode = validateScreenshot(screenshot, checkedMode);
-        const scope = validateScope(rootElementId, interactiveOnly, checkedMode);
+        const scope = validateScope(rootElementId, interactiveOnly ?? (checkedMode === 'screenshot' ? undefined : page?.interactiveOnly), checkedMode);
         if (follow !== undefined && typeof follow !== 'boolean') throw fail('invalid_observation', 'followModal must be a boolean.');
         if (follow) { const marked = markedSignal(signal); await lease.assert(session.id); await followModal(session, marked); }
         const result = await observeInternal(session, signal, { depth, mode: checkedMode, documentElementId, includeOffscreen: includeOffscreen === true, screenshot: screenshotMode, scope, metrics: metrics === true, relatedImages: relatedImages === true });

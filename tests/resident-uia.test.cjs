@@ -378,3 +378,38 @@ test('a row of an open drop-down list may be clicked inside its own popup, anyth
   assert.equal(await run(null, row), 'target_occluded', 'the bridge cannot tell');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row, [...point, ...point]), 'target_occluded', 'a drag');
 });
+
+test('after a click on a link the look waits for that page, also when the browser shows no load', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const texts = name => Array.from({ length: 10 }, (_, i) => ({ selector: `${name}-${i}`, type: 'Text', ...rect }));
+  const link = (selector, value) => ({ selector, name: selector, type: 'Hyperlink', value, ...rect });
+  const doc = (address, content) => ({ selector: 'page', name: 'page', type: 'Document', value: `https://x.test/${address}`, ...rect,
+    children: [link('next', 'https://x.test/b'), link('here', 'https://x.test/a#part'), link('script', 'javascript:void(0)'), ...texts(content)] });
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let queue = [], reads = 0;
+  backend.served = async verb => { if (verb !== 'tree') return null; reads++; const page = queue.length > 1 ? queue.shift() : queue[0];
+    return { windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'MozillaWindowClass', ...rect,
+      children: [{ selector: 'load', type: 'Button', automationId: 'reload-button', ...rect }, page] }] }] }; };
+  const look = async (...pages) => { queue = pages; reads = 0; const got = await backend.inspect(window, undefined, 32, { awaitPage: true }); return [got.elements.some(e => e.id === 'b-1'), got.pageLoading === true, reads]; };
+  assert.deepEqual(await look(doc('a', 'a')), [false, false, 1]);
+  for (const id of ['here', 'script', 'unknown']) { backend.linkFollowed(window, id); assert.deepEqual(await look(doc('a', 'a')), [false, false, 1], `${id} leads to no other page`); }
+  backend.linkFollowed(window, 'next');
+  assert.deepEqual(await look(doc('a', 'a'), doc('b', 'a'), doc('b', 'b')), [true, false, 3], 'a new address with the old content is not the new page yet');
+  assert.deepEqual(await look(doc('b', 'b')), [true, false, 1], 'and the wait is over');
+  await look(doc('a', 'a')); backend.linkFollowed(window, 'next');
+  const slow = await look(doc('a', 'a'));
+  assert.ok(!slow[0] && slow[1] && slow[2] > 3, 'a page that does not come is waited for, bounded, then reported');
+  assert.deepEqual(await look(doc('a', 'a')), [false, true, 1], 'and waited for only once');
+  backend.pagesSeen.get('1234:1').link -= 4000;
+  assert.deepEqual(await look(doc('a', 'a')), [false, false, 1], 'after three seconds nothing is claimed');
+});
+
+test('a browser window is read deep and filtered by default, with the headings of its page', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+  assert.equal(backend.pageDefaults(window), null); backend.browserWindows.add('1234');
+  assert.deepEqual(backend.pageDefaults(window), { depth: 32, interactiveOnly: true });
+  backend.served = async () => ({ windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'MozillaWindowClass', ...rect,
+    children: [{ selector: 'page', name: 'p', type: 'Document', ...rect, children: [{ selector: 'title', name: 'Title', type: 'Text', heading: true, ...rect }, { selector: 'text', name: 'words', type: 'Text', ...rect }] }] }] }] });
+  const got = await backend.inspect(window, undefined, 32, { interactiveOnly: true });
+  assert.deepEqual(got.elements.map(e => [e.id, e.heading]), [['root', undefined], ['page', undefined], ['title', true]]);
+});

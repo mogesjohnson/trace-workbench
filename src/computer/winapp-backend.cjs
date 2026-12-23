@@ -31,7 +31,7 @@ function interactiveNode(element, within) {
   if (within === 'header' && element.type === 'Button') return false;
   if (within === 'item' && (element.type === 'Edit' || element.type === 'Text')) return false;
   if (within === 'ComboBox' && element.type === 'Button') return false;
-  if (INTERACTIVE_TYPES.has(element.type) || element.hasMoreChildren === true) return true;
+  if (INTERACTIVE_TYPES.has(element.type) || element.hasMoreChildren === true || element.heading === true) return true;
   if (element.type === 'Text') return typeof element.value === 'string' && element.value.trim() !== '';
   return ['on', 'off', 'indeterminate'].includes(element.toggleState) || ['expanded', 'collapsed'].includes(element.expandState)
     || (element.isInvokable === true && !STRUCTURAL_TYPES.has(element.type));
@@ -40,6 +40,7 @@ function elementItem(element) {
   const item = { id: selector(element.selector), name: element.name || '', controlType: element.type || 'Unknown', enabled: element.isEnabled === true, offscreen: element.isOffscreen === true };
   if (typeof element.automationId === 'string' && element.automationId) item.automationId = element.automationId;
   if (typeof element.className === 'string' && element.className) item.className = element.className;
+  if (element.heading === true) item.heading = true;
   const secondaryActions = [];
   if (element.expandState === 'collapsed') secondaryActions.push('expand');
   if (element.expandState === 'expanded') secondaryActions.push('collapse');
@@ -371,11 +372,18 @@ const loadButton = node => node?.isOffscreen === true || node?.type === 'Documen
 const loadHint = entry => entry.elements[0]?.className === FIREFOX ? loadButton(entry.elements[0]) : entry.reloadHint;
 const pageLoading = entry => { const hint = loadHint(entry) ?? ''; return hint === 'stop-button' || /\b(?:esc|stop loading)\b|échap/i.test(hint); };
 const pageKey = node => pagesOf(node).map(page => `${page.selector} ${page.value ?? ''}`).join('\n');
-const PAGE_WAIT_MS = 600, PAGE_POLL_MS = 25;
+// A link says where it leads. Many sites (GitHub) then change the page in place: the browser never shows
+// a load, the address changes first and the content after it. Until both did, it is the page before.
+const pageIds = node => { const ids = new Set(); const walk = item => { if (item.selector) ids.add(item.selector); for (const child of item.children ?? []) walk(child); }; pagesOf(node).forEach(walk); return ids; };
+const samePage = (before, node) => { if (pageKey(node) === before.settled) return true; const now = pageIds(node); let kept = 0; for (const one of before.ids) if (now.has(one)) kept++; return before.ids.size > 0 && kept >= before.ids.size * 0.9; };
+const webAddress = value => { try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? url.href.split('#')[0] : null; } catch { return null; } };
+const PAGE_WAIT_MS = 600, PAGE_POLL_MS = 25, NEXT_PAGE_WAIT_MS = 1000, LINK_PAGE_MS = 3000;
 class WinappBackend {
   constructor({ binaryPath = DEFAULT_BINARY, bridgePath = DEFAULT_BRIDGE, indicatorPath = DEFAULT_INDICATOR, run = runProcess, platform = process.platform, arch = process.arch, verify = verifyFiles, verifyBridge = verifyBridgeFiles, verifyIndicator = verifyIndicatorFiles, supervisor } = {}) {
     this.pagesAsked = new Set();
     this.pagesSeen = new Map();
+    this.links = new Map();
+    this.browserWindows = new Set();
     this.binaryPath = binaryPath;
     this.bridgePath = bridgePath;
     this.indicatorPath = indicatorPath;
@@ -558,6 +566,7 @@ class WinappBackend {
         ...(typeof window.className === 'string' && window.className ? { className: window.className.slice(0, 256) } : {}),
         ...(window.isForeground === true ? { foreground: true } : {}) };
     });
+    this.browserWindows = new Set(discovered.filter(window => BROWSER.test(window.className ?? '')).map(window => window.id));
     const enriched = [];
     // One read-only process per bounded batch replaces one .NET process per window. Selected
     // targets are still individually revalidated immediately before capture and primary input.
@@ -629,6 +638,15 @@ class WinappBackend {
   // keeps every Gecko node. A subtree drops the window root, so a depth-1 read supplies it: bounds,
   // the capture selector and the movement guards stay window-level, and the window root stays the
   // first element unless a subtree is requested.
+  // After a click on a link to another address, the next looks wait for that page and say while it is not there.
+  linkFollowed(window, elementId) {
+    const key = `${window.id}:${window.processCreationTime ?? ''}`, to = this.links.get(key)?.get(elementId), before = this.pagesSeen.get(key);
+    if (!to || !before?.ids || before.settled.split('\n').some(page => webAddress(page.slice(page.indexOf(' ') + 1)) === to)) return;
+    this.pagesSeen.set(key, { ...before, waited: false, link: performance.now() });
+  }
+  // What a look at a browser window returns when the caller chose neither depth nor filter: pages nest
+  // deeper than windows (3 to 50 % of long pages at depth 8), and the filter keeps the answer small.
+  pageDefaults(window) { return this.browserWindows.has(window.id) ? { depth: 32, interactiveOnly: true } : null; }
   async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false, awaitPage = false } = {}) {
     // Off-screen nodes are not sent at all unless asked for: a long page has too many for one reply.
     const scoped = rootElementId !== undefined, seen = includeOffscreen ? '' : 'v';
@@ -673,17 +691,24 @@ class WinappBackend {
       // Later a page can be on its way: after a link, a new tab, an address. Until the browser has the
       // answer it shows the page before, or nothing. Wait for the new one once per load, not on every
       // look; what is still loading then is said in the observation.
-      if (loadHint(entry)) {
-        const before = this.pagesSeen.get(key), late = () => pageLoading(entry) && (pageMissing(entry.elements[0]) || pageKey(entry.elements[0]) === before?.settled);
+      const before = this.pagesSeen.get(key);
+      if (loadHint(entry) || before?.link) {
+        const top = () => entry.elements[0], due = () => before?.link !== undefined && performance.now() - before.link < LINK_PAGE_MS && !pageMissing(top()) && samePage(before, top());
+        const late = () => (pageLoading(entry) && (pageMissing(top()) || pageKey(top()) === before?.settled)) || due();
         let waited = before?.waited === true;
         if (awaitPage && !waited && late()) {
-          for (const until = performance.now() + PAGE_WAIT_MS; late() && performance.now() < until && !signal?.aborted;) {
+          for (const until = performance.now() + NEXT_PAGE_WAIT_MS; late() && performance.now() < until && !signal?.aborted;) {
             await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
             entry = await read(deep, 'Exact target UIA root was not returned.');
           }
           waited = true;
         }
-        this.pagesSeen.set(key, pageLoading(entry) ? { settled: before?.settled, waited } : { settled: pageKey(entry.elements[0]), waited: false });
+        entry.due = due();
+        this.pagesSeen.set(key, pageLoading(entry) || entry.due ? { ...before, waited } : { settled: pageKey(top()), ids: pageIds(top()), waited: false });
+      }
+      if (BROWSER.test(entry.elements[0]?.className ?? '')) {
+        const links = new Map(), collect = node => { if (node.type === 'Hyperlink' && node.selector && webAddress(node.value)) links.set(node.selector, webAddress(node.value)); for (const child of node.children ?? []) collect(child); };
+        entry.elements.forEach(collect); this.links.set(key, links);
       }
     }
     const root = (windowEntry ?? entry).elements[0];
@@ -729,7 +754,7 @@ class WinappBackend {
     for (const element of starts) visit(element);
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
-      ...(pageLoading(entry) ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
+      ...(pageLoading(entry) || entry.due ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
   // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.
   async focusedItem(window, signal) {
@@ -1283,6 +1308,7 @@ class WinappBackend {
     if (pointerArgs && (result.performed !== true || result.operation !== verb || result.inputEvents !== expectedEvents)) {
       fail('invalid_native_response', 'Pointer receipt did not confirm the complete sequence.', { outcome: 'unknown' });
     }
+    if (action.elementId !== undefined && !pointerClick && ['click', 'invoke'].includes(action.type)) this.linkFollowed(window, action.elementId);
     if (action.type === 'hover') await this.hoverRest(window, action.ms ?? HOVER_REST_MS, signal);
     if (result.hwnd !== undefined && String(result.hwnd) !== window.id) fail('window_identity_changed', 'Native action receipt targets another window.', { outcome: 'unknown' });
     const textDelivery = action.type !== 'type_text' ? undefined
