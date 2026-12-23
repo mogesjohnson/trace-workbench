@@ -90,14 +90,25 @@ internal sealed record InputDeclaration(int[] Keys, int[] Unicode)
         }
         else if (provider == "bridge")
         {
-            var pointer = args.Length == 7 && args[0] is "click" or "wheel";
+            var pointer = (args.Length == 7 && args[0] is "click" or "wheel" or "drag") || (args.Length == 5 && args[0] == "keys");
             if (args.Length == 0 || (!pointer && !new[] { "info", "identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "apps", "process", "packaged", "packaged-identities", "activate-package" }.Contains(args[0]))
                 || mutating != (args[0] is "activate" or "invoke" || pointer)) throw new TraceError("invalid_arguments", "Unsupported source-owned bridge operation or mutation declaration.");
             if (pointer && (!long.TryParse(args[1], out var hwnd) || hwnd <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
-                || !int.TryParse(args[3], out _) || !int.TryParse(args[4], out _))) throw new TraceError("invalid_arguments", "Pointer target and physical coordinates are invalid.");
+                || (args[0] == "keys" ? args[3] is not ("text" or "chord") || args[4].Length is 0 or > 8192 : !int.TryParse(args[3], out _) || !int.TryParse(args[4], out _)))) throw new TraceError("invalid_arguments", "Pointer target and physical coordinates are invalid.");
             if (pointer && args[0] == "wheel" && (!int.TryParse(args[5], out var dx) || !int.TryParse(args[6], out var dy)
                 || dx is < -2400 or > 2400 || dy is < -2400 or > 2400 || dx % 120 != 0 || dy % 120 != 0 || (dx == 0 && dy == 0)))
                 throw new TraceError("invalid_arguments", "Wheel deltas must use bounded nonzero 120-unit steps.");
+            if (args[0] == "drag")
+            {
+                if (!int.TryParse(args[5], out _) || !int.TryParse(args[6], out _)) throw new TraceError("invalid_arguments", "Drag end coordinates are invalid.");
+                keys.Add(1);
+            }
+            if (args[0] == "keys")
+            {
+                // Declared as widely as the engine's send-keys: layout keys or Unicode packets.
+                foreach (var key in Enumerable.Range(8, 247)) keys.Add(key);
+                if (args[3] == "text") foreach (var c in args[4]) unicode.Add(c);
+            }
             if (pointer && args[0] == "click")
             {
                 if (args[6] is not ("1" or "2") || (args[6] == "2" && args[5] != "left")) throw new TraceError("invalid_arguments", "Unsupported click count.");

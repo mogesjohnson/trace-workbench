@@ -122,3 +122,31 @@ Compared with the engine on open windows, depth 8 and 32: Calculator 54 nodes, S
 `invoke` differs from the engine in two ways: it uses only the first pattern the element offers and tries no other after a failure (`invoke_failed`, outcome unknown), and it does not take the engine's own cross-process desktop turn. Not checked on this build: the physical stop keys, and a helper killed during an invoke.
 
 With the display off, Windows suspends Store applications and no window is in front; Calculator then shows only its title bar, and sessions stop with `foreground_unavailable`.
+
+## Input through the resident bridge (2026-12-22, evening)
+
+One PC, caller-side times of the controller, median ms. Old: the build before clicks, keys, wheel and drag moved into the bridge. Calculator, 5 rounds; every result was read from the display.
+
+| Action | old | new |
+|---|---|---|
+| click on an element | 402 | 77 |
+| click at a point | 755 | 76 |
+| invoke | 104 | 90 |
+| press_key | refused | 81 |
+| type_text (3 characters) | refused | 102 |
+| observe with picture | 57 | 48 |
+
+`press_key` and `type_text` were refused in every Store app (`focus_not_acquired`): the focused control belongs to the hosted process, not to the frame window. The bridge now accepts it only inside a `Windows.UI.Core.CoreWindow` that is a child of that exact `ApplicationFrameWindow`.
+
+The WinForms fixture (tests/fixtures/computer-app), 3 rounds, all 21 effects read from its receipt; no key or button stayed down:
+
+| Action | old | bridge input | and one tree request |
+|---|---|---|---|
+| click on an element | 911 | 661 | 355 |
+| click at a point | 1299 | 655 | 353 |
+| press_key | 793 | 660 | 353 |
+| type_text (23 characters) | 1147 | 1034 | 702 |
+| wheel | 949 | 664 | 358 |
+| drag | 1311 | 1133 | 836 |
+
+Known cost: once a document read has run (the text check around typing), each later tree read of this window takes about 150 ms instead of 47. Without typing, clicks there take about 150 ms. The tree after the change equals the engine's in Calculator (54 nodes) and Windows Terminal (23), depth 8 and 32.

@@ -112,28 +112,32 @@ internal static partial class Program
     {
         var top = Automation.ElementFromHandleBuildCache(hwnd, NodeCache(ScopeSubtree)) ?? throw NotServed("The window has no UIA root.");
         var all = new List<UiaNode>();
+        var counts = new Dictionary<string, int>();
+        // The one request already holds the whole subtree, so nodes past the depth are counted from it.
+        void Count(IUIAutomationElementArray children)
+        {
+            for (var i = 0; i < children.Length; i++)
+            {
+                var child = children.GetElement(i);
+                if (Filled(child.CachedAutomationId) is { } id) counts[id] = counts.GetValueOrDefault(id) + 1;
+                if (child.GetCachedChildren() is { Length: > 0 } below) Count(below);
+            }
+        }
         UiaNode Visit(IUIAutomationElement element, int level)
         {
             if (all.Count >= MaxUiaNodes) throw NotServed("The UIA tree exceeds its node bound.");
             var node = ReadNode(element); all.Add(node);
+            if (level > 0 && node.AutomationId is { } named) counts[named] = counts.GetValueOrDefault(named) + 1;
             var children = element.GetCachedChildren();
             var count = children?.Length ?? 0;
             if (count == 0) return node;
-            if (level >= depth) { node.HasMoreChildren = true; return node; }
+            if (level >= depth) { node.HasMoreChildren = true; Count(children!); return node; }
             node.Children = new List<UiaNode>(count);
             for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1));
             return node;
         }
         var root = Visit(top, 0);
-        if (all.Any(node => node.AutomationId is not null))
-        {
-            var named = Automation.CreateNotCondition(Automation.CreatePropertyCondition(UiaAutomationId, ""));
-            var found = top.FindAllBuildCache(ScopeDescendants, named, UiaCache(ScopeElement, UiaAutomationId));
-            var counts = new Dictionary<string, int>();
-            for (var i = 0; i < (found?.Length ?? 0); i++)
-                if (Filled(found!.GetElement(i).CachedAutomationId) is { } id) counts[id] = counts.GetValueOrDefault(id) + 1;
-            foreach (var node in all) if (node.AutomationId is { } own && counts.GetValueOrDefault(own) == 1) node.Selector = own;
-        }
+        foreach (var node in all) if (node.AutomationId is { } own && counts.GetValueOrDefault(own) == 1) node.Selector = own;
         return (root, all);
     }
 
@@ -184,17 +188,26 @@ internal static partial class Program
     {
         var walker = Automation.RawViewWalker;
         var current = focused;
+        // A Store app draws its controls in its own process, inside a CoreWindow that is a child of the
+        // frame window TRACE was given. Only that exact nesting lets another process hold the focus.
+        var framed = ClassName(hwnd) == "ApplicationFrameWindow";
+        uint content = 0;
         for (var level = 0; level < 40; level++)
         {
             var owner = current.CurrentProcessId;
-            if (owner != 0 && owner != pid) return false;
+            if (owner != 0 && owner != pid)
+            {
+                if (!framed || content != 0 && (uint)owner != content) return false;
+                content = (uint)owner;
+            }
             var native = current.CurrentNativeWindowHandle;
             if (native != 0)
             {
                 var top = GetAncestor(native, 2 /* GA_ROOT */);
                 if (GetWindowThreadProcessId(native, out var nativePid) == 0 || top == 0 || GetWindowThreadProcessId(top, out var topPid) == 0)
                     throw NotServed("The focused element's window is no longer available.");
-                return nativePid == pid && top == hwnd && topPid == pid;
+                if (top != hwnd || topPid != pid) return false;
+                return content == 0 ? nativePid == pid : nativePid == content && ClassName(native) == "Windows.UI.Core.CoreWindow";
             }
             if (walker.GetParentElement(current) is not { } parent) return false;
             current = parent;

@@ -18,8 +18,10 @@ function fixture({ refuse = {}, ready = true } = {}) {
     let value;
     if (verb === 'capture') { await fs.writeFile(args[3], png(100, 100), { flag: 'wx' }); value = { ...pinned, filePath: args[3], width: 100, height: 100 }; }
     else if (verb === 'screenshot') { const file = args[args.indexOf('--output') + 1]; await fs.writeFile(file, png(100, 100)); value = { hwnd: 1234, processId: 456, filePath: file, width: 100, height: 100 }; }
-    else if (provider === 'bridge') value = { tree: { ...pinned, ...tree() }, root: { ...pinned, bounds: rect }, focus: { ...pinned, hasFocus: true, element: button }, invoke: { ...pinned, pattern: 'InvokePattern' } }[verb] ?? geometry;
-    else value = { status: { hwnd: 1234, processId: 456, processName: 'fixture', coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 } }[verb];
+    else if (provider === 'bridge') value = { tree: { ...pinned, ...tree() }, root: { ...pinned, bounds: rect }, focus: { ...pinned, hasFocus: true, element: button }, invoke: { ...pinned, pattern: 'InvokePattern' },
+      keys: { ...pinned, performed: true, operation: 'keys', inputEvents: 2 }, drag: { ...pinned, performed: true, operation: 'drag', inputEvents: 23 }, wheel: { ...pinned, performed: true, operation: 'wheel', inputEvents: 1 },
+      hit: { ...pinned, method: 'public-win32-hit', points: Array.from({ length: (args.length - 3) / 2 }, (_, i) => ({ x: Number(args[3 + 2 * i]), y: Number(args[4 + 2 * i]), clear: true })) } }[verb] ?? geometry;
+    else value = { status: { hwnd: 1234, processId: 456, processName: 'fixture', coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 }, 'send-keys': { hwnd: 1234 } }[verb];
     return { stdout: JSON.stringify(value), stderr: '', exitCode: 0 };
   } } });
   const seen = provider => [...new Set(calls.filter(call => call.provider === provider).map(call => call.verb))];
@@ -66,5 +68,29 @@ test('invoke is dispatched once: served, refused before any effect, or failed wi
     const failed = fixture({ refuse: { invoke: code } });
     await assert.rejects(act(failed), error => error.code === code && error.details.outcome === 'unknown');
     assert.deepEqual([count(failed, 'bridge'), count(failed, 'winapp')], [1, 0]);
+  }
+});
+
+const input = async (f, action) => { const observation = await f.backend.observe({ window, includeScreenshot: false }); return f.backend.act({ window, observation, action }); };
+const sent = (f, verb) => f.calls.filter(call => call.verb === verb);
+test('typing, keys, drag and wheel go through the resident bridge once, and winapp is not started', async () => {
+  for (const [action, verb, rest] of [
+    [{ type: 'type_text', text: 'aB\n' }, 'keys', ['text', 'aB\n']], [{ type: 'press_key', key: 'Ctrl+A' }, 'keys', ['chord', 'ctrl+a']],
+    [{ type: 'drag', fromX: 1, fromY: 2, toX: 30, toY: 40 }, 'drag', ['11', '22', '40', '60']],
+    [{ type: 'scroll', x: 12, y: 12, deltaX: 0, deltaY: -240 }, 'wheel', ['25', '35', '0', '-240']]]) {
+    const f = fixture(), receipt = await input(f, action);
+    assert.deepEqual(sent(f, verb).map(call => call.args), [[verb, '1234', '456', ...rest]], action.type);
+    assert.equal(sent(f, verb)[0].options.mutating, true); assert.equal(receipt.engine, 'public-win32-sendinput');
+    assert.equal(f.seen('winapp').some(name => ['send-keys', 'drag', 'scroll', 'click'].includes(name)), false);
+  }
+});
+test('winapp types only when the bridge sent nothing; a failure after that is unknown and never repeated', async () => {
+  const refused = fixture({ refuse: { keys: 'input_not_served' } });
+  assert.equal((await input(refused, { type: 'press_key', key: 'alt+f' })).engine, 'winapp');
+  assert.deepEqual([sent(refused, 'keys').length, sent(refused, 'send-keys').length], [1, 1]);
+  for (const code of ['foreground_lost', 'input_rejected']) {
+    const failed = fixture({ refuse: { keys: code } });
+    await assert.rejects(input(failed, { type: 'type_text', text: 'abc' }), error => error.code === code && error.details.outcome === 'unknown');
+    assert.deepEqual([sent(failed, 'keys').length, sent(failed, 'send-keys').length], [1, 0]);
   }
 });

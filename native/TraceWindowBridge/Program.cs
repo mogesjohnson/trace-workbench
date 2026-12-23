@@ -14,9 +14,9 @@ internal static partial class Program
     private static int Main(string[] args) => args.Length == 1 && args[0] == "serve" ? Serve() : Execute(args);
 
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
-    // Only read verbs and activation are served, each with the guards of a single run. Pointer input,
-    // release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke"];
+    // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
+    // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -47,7 +47,7 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
             if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
@@ -64,7 +64,8 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "focus") { FocusedElement(args); return 0; }
             if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
-            if (args.Length > 0 && args[0] is "click" or "wheel") { Pointer(args); return 0; }
+            if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
+            if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
             if (args.Length == 1 && args[0] == "release-left")
             {
                 // Release is intentionally independent of HWND lifetime/foreground. A drag can outlive
@@ -234,7 +235,11 @@ internal static partial class Program
         if (args.Length != 7 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
             || !int.TryParse(args[3], out var x) || !int.TryParse(args[4], out var y))
             throw new BridgeException("invalid_arguments", "Pointer operation requires HWND PID physicalX physicalY and two bounded gesture arguments.");
-        var inputs = PointerInputs(args[0], args[5], args[6]);
+        var drag = args[0] == "drag";
+        int toX = 0, toY = 0;
+        if (drag && (!int.TryParse(args[5], out toX) || !int.TryParse(args[6], out toY)))
+            throw new BridgeException("invalid_arguments", "Drag requires physical end coordinates.");
+        var inputs = drag ? [] : PointerInputs(args[0], args[5], args[6]);
         var hwnd = new nint(raw);
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()
@@ -243,6 +248,8 @@ internal static partial class Program
             if (IsIconic(hwnd) || GetForegroundWindow() != hwnd) throw new BridgeException("foreground_not_target", "Pointer target must be foreground and restored.");
             if (!GetWindowRect(hwnd, out var rect) || x < rect.Left || x >= rect.Right || y < rect.Top || y >= rect.Bottom)
                 throw new BridgeException("invalid_coordinates", "Pointer must remain inside the exact target window.");
+            if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
+                throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
             var hit = WindowFromPoint(new Point { X = x, Y = y });
             if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", "Another window covers the requested point.");
         }
@@ -250,14 +257,131 @@ internal static partial class Program
         if (!SetCursorPos(x, y) || !GetCursorPos(out var cursor) || cursor.X != x || cursor.Y != y)
             throw new BridgeException("pointer_not_positioned", "Windows did not position the cursor at the requested physical point.");
         Ready();
+        if (drag) { Drag(hwnd, pid, x, y, toX, toY); return; }
         // One insertion batches both axes or the complete native down/up double-click sequence.
         // Partial insertion is uncertain; the supervising owner balances the declared button after exit.
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length)
             throw new BridgeException("input_rejected", "Windows accepted only part or none of the pointer sequence.");
         Write(new { hwnd = raw.ToString(), pid, performed = true, operation = args[0], inputEvents = inputs.Length, method = "public-win32-sendinput" });
     }
+    // The pinned engine's gesture: press, 20 moves 10 ms apart, release, with 50 ms at each end.
+    private static void Drag(nint hwnd, uint pid, int x, int y, int toX, int toY)
+    {
+        void Mouse(uint flags, int px = 0, int py = 0)
+        {
+            Input[] one = [new() { Type = 0, Mouse = new MouseInput { X = px, Y = py, Flags = flags } }];
+            if (SendInput(1, one, Marshal.SizeOf<Input>()) != 1) throw new BridgeException("input_rejected", "Windows did not accept the complete drag.");
+        }
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
+        int Scale(int value, int origin, int size) => Math.Clamp((int)Math.Round((value - origin) * 65535.0 / Math.Max(size - 1, 1)), 0, 65535);
+        void Move(int px, int py) => Mouse(0xC001 /* MOVE | VIRTUALDESK | ABSOLUTE */, Scale(px, left, width), Scale(py, top, height));
+        Move(x, y); Thread.Sleep(50);
+        Mouse(0x0002);
+        try
+        {
+            Thread.Sleep(50);
+            for (var i = 1; i <= 20; i++)
+            {
+                Move(x + (int)Math.Round((toX - x) * (i / 20.0)), y + (int)Math.Round((toY - y) * (i / 20.0)));
+                Thread.Sleep(10);
+            }
+            Thread.Sleep(50);
+        }
+        finally { Mouse(0x0004); }
+        Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 23, method = "public-win32-sendinput" });
+    }
+
+    private static readonly Dictionary<string, int> NamedKeys = new()
+    {
+        ["enter"] = 0x0D, ["tab"] = 0x09, ["esc"] = 0x1B, ["escape"] = 0x1B, ["space"] = 0x20, ["backspace"] = 0x08, ["delete"] = 0x2E, ["insert"] = 0x2D,
+        ["home"] = 0x24, ["end"] = 0x23, ["pageup"] = 0x21, ["pagedown"] = 0x22, ["up"] = 0x26, ["down"] = 0x28, ["left"] = 0x25, ["right"] = 0x27
+    };
+    private static Input KeyInput(int vk, int scan, uint flags) => new() { Type = 1, Mouse = new MouseInput { X = vk | scan << 16, Y = (int)flags } }; // KEYBDINPUT shares the union.
+    private static BridgeException KeysNotServed(string reason) => new("input_not_served", reason);
+
+    // The same events as the pinned engine: layout keys where the layout has them, else Unicode packets.
+    private static void AppendChar(List<Input> events, char value, nint layout)
+    {
+        var scan = VkKeyScanEx(value, layout);
+        int vk = scan & 0xFF, shift = scan >> 8 & 0xFF;
+        if (scan == -1 || vk == 0xFF || (shift & 6) != 0) { events.Add(KeyInput(0, value, 4)); events.Add(KeyInput(0, value, 6)); return; }
+        if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 0));
+        events.Add(KeyInput(vk, 0, 0)); events.Add(KeyInput(vk, 0, 2));
+        if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 2));
+    }
+
+    // Alt chords and modified Escape stay with the engine, which owns the refusal of system combinations.
+    private static List<Input> ChordEvents(string chord, nint layout)
+    {
+        var parts = chord.Split('+');
+        var events = new List<Input>();
+        var name = parts[^1];
+        var modifiers = parts[..^1].Select(part => part switch { "ctrl" => 0x11, "shift" => 0x10, _ => throw KeysNotServed("The modifier is not served.") }).ToArray();
+        if (name.Length == 1 && char.IsAsciiLetterOrDigit(name[0]) && modifiers.Length == 0) { AppendChar(events, name[0], layout); return events; }
+        int vk;
+        if (NamedKeys.TryGetValue(name, out var named)) vk = named;
+        else if (name.Length == 1 && char.IsAsciiLetterOrDigit(name[0]) && VkKeyScanEx(name[0], layout) is var scan && scan != -1) vk = scan & 0xFF;
+        else if (name.StartsWith('f') && int.TryParse(name[1..], out var number) && number is >= 1 and <= 16) vk = 0x6F + number;
+        else if (name.StartsWith("vk=0x") && int.TryParse(name[5..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var raw) && raw is (>= 0x60 and <= 0x6E) or (>= 0xBA and <= 0xDE)) vk = raw;
+        else throw KeysNotServed("The key is not served.");
+        if (vk == 0x1B && modifiers.Length > 0) throw KeysNotServed("Modified Escape is not served.");
+        var extended = vk is >= 0x21 and <= 0x28 or 0x2D or 0x2E ? 1u : 0u;
+        foreach (var modifier in modifiers) events.Add(KeyInput(modifier, 0, 0));
+        events.Add(KeyInput(vk, 0, extended)); events.Add(KeyInput(vk, 0, extended | 2));
+        foreach (var modifier in modifiers.Reverse()) events.Add(KeyInput(modifier, 0, 2));
+        return events;
+    }
+
+    private static void TypeKeys(string[] args)
+    {
+        if (args.Length != 5 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
+            || args[3] is not ("text" or "chord") || args[4].Length is 0 or > 8192)
+            throw new BridgeException("invalid_arguments", "Key input requires HWND PID text|chord and bounded content.");
+        var hwnd = new nint(raw);
+        GuardEnabled(hwnd, pid);
+        var layout = GetKeyboardLayout(GetWindowThreadProcessId(hwnd, out _));
+        var batches = new List<List<Input>>();
+        if (args[3] == "chord") batches.Add(ChordEvents(args[4], layout));
+        else foreach (var chunk in args[4].Replace("\r\n", "\r").Replace('\n', '\r').Chunk(16))
+        {
+            var events = new List<Input>();
+            foreach (var value in chunk) AppendChar(events, value, layout);
+            batches.Add(events);
+        }
+        // Nothing has been sent yet, so the engine may still apply its own foreground rules.
+        if (GetForegroundWindow() != hwnd) throw KeysNotServed("The exact window is not in the foreground.");
+        var sent = 0;
+        foreach (var batch in batches)
+        {
+            if (sent > 0)
+            {
+                Thread.Sleep(15);
+                if (GetForegroundWindow() != hwnd) throw new BridgeException("foreground_lost", "The window lost the foreground while text was being sent; part of it was delivered.");
+            }
+            if (SendInput((uint)batch.Count, batch.ToArray(), Marshal.SizeOf<Input>()) != batch.Count)
+                throw new BridgeException("input_rejected", "Windows accepted only part or none of the key sequence.");
+            sent += batch.Count;
+        }
+        Write(new { hwnd = raw.ToString(), pid, performed = true, operation = "keys", inputEvents = sent, method = "public-win32-sendinput" });
+    }
+    private static void KeysSelfTest()
+    {
+        void Require(bool value) { if (!value) throw new BridgeException("selftest_failed", "Key contract check failed without input."); }
+        int[] Keys(string chord) => ChordEvents(chord, 0).Select(e => (e.Mouse.X & 0xFFFF) | e.Mouse.Y << 16).ToArray();
+        Require(Keys("ctrl+shift+enter").SequenceEqual([0x11, 0x10, 0x0D, 0x2000D, 0x20010, 0x20011]));
+        Require(Keys("left").SequenceEqual([0x10025, 0x30025]) && Keys("f16").SequenceEqual([0x7F, 0x2007F]) && Keys("vk=0xbb").SequenceEqual([0xBB, 0x200BB]));
+        foreach (var refused in new[] { "alt+f4", "alt+tab", "ctrl+esc", "ctrl+shift+escape", "win+l", "win", "printscreen", "ctrl+alt+delete", "vk=0x5b", "vk=0x2c", "f17", "" })
+        {
+            var rejected = false;
+            try { ChordEvents(refused, 0); } catch (BridgeException error) { rejected = error.Code == "input_not_served"; }
+            Require(rejected);
+        }
+        var unicode = new List<Input>(); AppendChar(unicode, '\u6f22', 0);
+        Require(unicode.Count == 2 && unicode[0].Mouse.X == 0x6f22 << 16 && unicode[0].Mouse.Y == 4 && unicode[1].Mouse.Y == 6);
+    }
     private static void PointerSelfTest()
     {
+        KeysSelfTest();
         void Require(bool value) { if (!value) throw new BridgeException("selftest_failed", "Pointer contract check failed without input."); }
         Require(Marshal.SizeOf<Input>() == 40);
         foreach (var pair in new[] { ("left", 2u), ("right", 8u), ("middle", 32u) })
@@ -376,6 +500,9 @@ internal static partial class Program
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, uint attribute, out Rect value, int size);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern short VkKeyScanEx(char value, nint layout);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool BringWindowToTop(nint hwnd);
     [DllImport("user32.dll")] private static extern nint SetActiveWindow(nint hwnd);

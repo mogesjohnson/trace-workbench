@@ -42,8 +42,10 @@ test('point and element variants use supervised bridge with exact button/count a
     assert.equal(call.provider, 'bridge'); assert.equal(call.options.mutating, true);
     assert.equal(receipt.engine, 'public-win32-sendinput'); assert.equal(f.calls.some(c => c.verb), false);
   }
-  const legacy = fixture(); await legacy.act({ type: 'click', x: 3, y: 4 });
-  assert.equal(legacy.calls.find(c => c.verb)?.verb, 'drag');
+  // A plain left click takes the same supervised path; winapp is not started for it.
+  const plain = fixture(); await plain.act({ type: 'click', x: 3, y: 4 });
+  assert.deepEqual(plain.calls.find(c => c.args[0] === 'click').args, ['click', '123', '7', '103', '204', 'left', '1']);
+  assert.equal(plain.calls.some(c => c.verb), false);
 });
 test('unsupervised variants fail before activation; partial/malformed receipts remain unknown without replay', async () => {
   const f = fixture(); f.backend.supervisor = null;
