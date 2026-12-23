@@ -234,6 +234,7 @@ function actSummary(before, fresh) {
   const titleChanged = before.window?.title !== fresh.window?.title;
   return { elementCount: fresh.elements?.length ?? 0, focused: compactFocus(fresh.focused),
     ...(titleChanged ? { titleChanged: true, title: short(fresh.window?.title) } : {}),
+    ...(fresh.accessibility?.pageLoading ? { pageLoading: true } : {}),
     targetState: fresh.targetState, changes: elementDiff(before.elements, fresh.elements),
     // A menu or tooltip the action opened is reported here, so a summary shows it without an observe.
     ...(fresh.relatedWindows?.available === false || fresh.relatedWindows?.windows?.length ? { relatedWindows: fresh.relatedWindows } : {}) };
@@ -664,7 +665,7 @@ function createComputerController(options = {}) {
       sessionId: session.id, observationId, window: interactiveOnly ? leanWindow(snapshot.window) : snapshot.window, bounds,
       elements: interactiveOnly ? (snapshot.elements ?? []).map(leanElement) : snapshot.elements ?? [], observedAt: new Date(observedAtMs).toISOString(),
       coordinateSpace: 'window-local-physical-pixels', coordinates: coordinateContract(bounds, snapshot.dpi, screenshot, snapshot.dpiAwareness), captureMethod: snapshot.captureMethod ?? 'native-window',
-      accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth,
+      accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth, ...(snapshot.pageLoading === true ? { pageLoading: true } : {}),
         ...(Number.isInteger(snapshot.offscreenOmitted) && snapshot.offscreenOmitted > 0 ? { offscreenOmitted: snapshot.offscreenOmitted } : {}),
         ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
         ...(Array.isArray(snapshot.hierarchy) && snapshot.hierarchy.length ? { hierarchy: snapshot.hierarchy } : {}) },

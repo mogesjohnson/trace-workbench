@@ -356,10 +356,15 @@ function deliveredPrefix(before, after, text) {
 const pagesOf = node => node?.isOffscreen === true ? [] : node?.type === 'Document' ? [node] : (node?.children ?? []).flatMap(pagesOf);
 const cutShort = node => node?.hasMoreChildren === true || (node?.children ?? []).some(cutShort);
 const pageMissing = node => { const pages = pagesOf(node); return !cutShort(node) && (!pages.length || pages.some(page => !page.children?.length)); };
+// A page is on its way: the browser's reload button stops the load now (its description, see ReloadHint
+// in the bridge). Known for Edge in languages whose Escape key is Esc or Échap, and for Chrome in English.
+const pageLoading = entry => /\b(?:esc|stop loading)\b|échap/i.test(entry.reloadHint ?? '');
+const pageKey = node => pagesOf(node).map(page => `${page.selector} ${page.value ?? ''}`).join('\n');
 const PAGE_WAIT_MS = 600, PAGE_POLL_MS = 25;
 class WinappBackend {
   constructor({ binaryPath = DEFAULT_BINARY, bridgePath = DEFAULT_BRIDGE, indicatorPath = DEFAULT_INDICATOR, run = runProcess, platform = process.platform, arch = process.arch, verify = verifyFiles, verifyBridge = verifyBridgeFiles, verifyIndicator = verifyIndicatorFiles, supervisor } = {}) {
     this.pagesAsked = new Set();
+    this.pagesSeen = new Map();
     this.binaryPath = binaryPath;
     this.bridgePath = bridgePath;
     this.indicatorPath = indicatorPath;
@@ -607,13 +612,14 @@ class WinappBackend {
   // keeps every Gecko node. A subtree drops the window root, so a depth-1 read supplies it: bounds,
   // the capture selector and the movement guards stay window-level, and the window root stays the
   // first element unless a subtree is requested.
-  async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false } = {}) {
+  async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false, awaitPage = false } = {}) {
     const scoped = rootElementId !== undefined;
     const read = async (args, missing) => {
       const result = part ?? (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
         ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
+      if (typeof result.reloadHint === 'string') entry.reloadHint = result.reloadHint;
       return entry;
     };
     // winapp 0.7.1 can answer an unresolved selector with the window root, or fail with a generic
@@ -644,6 +650,21 @@ class WinappBackend {
           entry = await read(deep, 'Exact target UIA root was not returned.');
         }
         if (!signal?.aborted) this.pagesAsked.add(key);
+      }
+      // Later a page can be on its way: after a link, a new tab, an address. Until the browser has the
+      // answer it shows the page before, or nothing. Wait for the new one once per load, not on every
+      // look; what is still loading then is said in the observation.
+      if (entry.reloadHint) {
+        const seen = this.pagesSeen.get(key), late = () => pageLoading(entry) && (pageMissing(entry.elements[0]) || pageKey(entry.elements[0]) === seen?.settled);
+        let waited = seen?.waited === true;
+        if (awaitPage && !waited && late()) {
+          for (const until = performance.now() + PAGE_WAIT_MS; late() && performance.now() < until && !signal?.aborted;) {
+            await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
+            entry = await read(deep, 'Exact target UIA root was not returned.');
+          }
+          waited = true;
+        }
+        this.pagesSeen.set(key, pageLoading(entry) ? { settled: seen?.settled, waited } : { settled: pageKey(entry.elements[0]), waited: false });
       }
     }
     const root = (windowEntry ?? entry).elements[0];
@@ -684,7 +705,7 @@ class WinappBackend {
     for (const element of starts) visit(element);
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
-      ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
+      ...(pageLoading(entry) ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
   // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.
   async focusedItem(window, signal) {
@@ -927,7 +948,7 @@ class WinappBackend {
     // to name the focused control. The list the caller already has serves for that; everything else here
     // is read fresh. Whatever does not fit that list exactly gets the whole read below.
     const reused = known && !restored && rootElementId === undefined ? await measure('uia', () => this.knownState(window, signal, known)) : null;
-    const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly }));
+    const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly, awaitPage: true }));
     geometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     const captured = captureBounds(bounds(geometry.frameBounds), state.bounds);
     await measure('identity', () => this.identity(window, signal, geometry));

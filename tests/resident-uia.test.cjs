@@ -262,3 +262,22 @@ test('the first look at a Chromium window waits for its page, once, and only the
   const none = await run('Chrome_WidgetWin_1', [[]]);
   assert.ok(none.after > 3 && none.second === 1, 'a window without a page waits once');
 });
+
+test('a look while the browser still loads waits for the new page once per load and says so', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, idle = 'Refresh (Ctrl+R)', busy = 'Stop (Esc)', window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const doc = name => [{ selector: name, type: 'Document', value: `http://x/${name}`, ...rect, children: [{ selector: `${name}-text`, type: 'Text', ...rect }] }];
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let queue = [], reads = 0;
+  backend.served = async verb => { if (verb !== 'tree') return null; reads++; const [reloadHint, children] = queue.length > 1 ? queue.shift() : queue[0];
+    return { reloadHint, windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'Chrome_WidgetWin_1', ...rect, children }] }] }; };
+  const look = async (answers, awaitPage = true) => { queue = answers; reads = 0; const got = await backend.inspect(window, undefined, 32, { awaitPage }); return [got.elements[1]?.id, got.pageLoading === true, reads]; };
+  assert.deepEqual(await look([[idle, doc('a')]]), ['a', false, 1]);
+  assert.deepEqual(await look([[busy, doc('a')], [busy, doc('a')], [idle, doc('b')]]), ['b', false, 3], 'the page before is not returned when the new one comes in time');
+  assert.deepEqual(await look([[busy, []], [busy, doc('c')]]), ['c', true, 2], 'new content ends the wait, the load is still reported');
+  assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'a new page that loads on costs no wait');
+  assert.deepEqual(await look([[idle, doc('c')]]), ['c', false, 1]);
+  assert.deepEqual(await look([[busy, doc('c')]], false), ['c', true, 1], 'the check before an action never waits');
+  const slow = await look([[busy, doc('c')]]);
+  assert.ok(slow[0] === 'c' && slow[1] && slow[2] > 3, 'a slow answer is waited for, bounded, then reported');
+  assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'and only once per load');
+  assert.deepEqual(await look([[undefined, doc('c')]]), ['c', false, 1], 'no reload button, no claim');
+});

@@ -26,7 +26,7 @@ internal static partial class Program
     };
     private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaProcessId = 30002, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
         UiaPassword = 30019, UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
-        ExpandState = 30070, ToggleState = 30086, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
+        ExpandState = 30070, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
     private const int MaxUiaNodes = 10000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
     private static readonly JsonSerializerOptions UiaJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         MaxDepth = 256, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -184,7 +184,7 @@ internal static partial class Program
         var path = args.Length == 5 && args[3] == "path";
         var depth = 0;
         if (!path && (!int.TryParse(args[3], out depth) || depth is < 0 or > 32)) throw new BridgeException("invalid_arguments", "Tree depth must be 0 through 32.");
-        UiaNode? window = null;
+        UiaNode? window = null; string? reloadHint = null;
         var root = Uia(() =>
         {
             // The way to an element that is already known: from the last tree when the element itself, asked
@@ -195,7 +195,7 @@ internal static partial class Program
             }
             // An id is unique in the whole window or it is no id, so a part is cut out of a whole read.
             var (top, all) = ReadTree(hwnd, 32, args.Length == 4 ? depth : 32);
-            if (args.Length == 4) return Cut(top, depth);
+            if (args.Length == 4) { if (depth > 1) reloadHint = ReloadHint(all); return Cut(top, depth); }
             window = Copy(top, null);
             var matches = all.Where(node => node.Selector == args[4] || (path && node.Slug == args[4])).Take(2).ToList();
             if (matches.Count == 1) return path ? PathTo(top, matches[0])! : Cut(matches[0], depth);
@@ -203,7 +203,20 @@ internal static partial class Program
             throw NotServed("The element id does not name exactly one element of the window.");
         });
         Guard(hwnd, pid);
-        WriteUia(new { hwnd = hwnd.ToString(), pid, window, windows = new[] { new { hwnd = hwnd.ToString(), coordinateSpace = "physical-screen-pixels", elements = new[] { root } } } });
+        WriteUia(new { hwnd = hwnd.ToString(), pid, window, reloadHint, windows = new[] { new { hwnd = hwnd.ToString(), coordinateSpace = "physical-screen-pixels", elements = new[] { root } } } });
+    }
+    // A Chromium browser keeps the name of its reload button while a page loads; only the description
+    // says that it stops the load now. It is no part of the tree read, so it is asked for on its own.
+    private static string? ReloadHint(List<UiaNode> all)
+    {
+        if (all[0].ClassName?.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal) != true) return null;
+        if (all.FirstOrDefault(node => node.Type == "Button" && node.ClassName == "ReloadButton")?.Element is not { } button) return null;
+        try
+        {
+            var now = button.BuildUpdatedCache(UiaCache(ScopeElement, UiaFullDescription, UiaLegacyDescription));
+            return Filled(now?.GetCachedPropertyValue(UiaFullDescription) as string) ?? Filled(now?.GetCachedPropertyValue(UiaLegacyDescription) as string);
+        }
+        catch (COMException) { return null; }
     }
     private static UiaNode Copy(UiaNode node, List<UiaNode>? children) => new()
     {
