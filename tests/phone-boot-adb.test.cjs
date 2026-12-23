@@ -15,7 +15,9 @@ test('openPorts finds a listening localhost port and honours skip', async (t) =>
   await new Promise((resolve) => server.once('listening', resolve));
   t.after(() => server.close());
   const { port } = server.address();
-  assert.deepEqual(await openPorts({ from: port - 2, to: port + 2 }), [port]);
+  // The ports next to it can belong to another test that runs at the same time.
+  assert.ok((await openPorts({ from: port - 2, to: port + 2 })).includes(port));
+  assert.deepEqual(await openPorts({ from: port, to: port }), [port]);
   assert.deepEqual(await openPorts({ from: port, to: port, skip: [port] }), []);
 });
 

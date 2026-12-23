@@ -146,3 +146,32 @@ test('set_value goes to the bridge once, falls back only when nothing was writte
   const broken = fixture({ refuse: { value: 'set_value_failed' } }), failed = await treesDuring(broken, value);
   assert.equal(failed.result.code, 'set_value_failed'); assert.notEqual(failed.result.details?.outcome, 'not_dispatched'); assert.equal(broken.seen('winapp').includes('set-value'), false);
 });
+// While a menu slides open the focused control's bounds differ between the tree read and the focus read.
+test('focus on a moving control is bound by the bridge\'s UI Automation identity, never by it alone', async () => {
+  const moving = { ...button, selector: 'transient-7', width: 14 }, twin = { ...button, selector: 'go-2', automationId: '', x: 40 };
+  const bindTo = async (reply, elements = [button, twin]) => {
+    const f = fixture(), run = f.backend.supervisor.run;
+    f.backend.supervisor.run = async (provider, args, options) => args[0] === 'focus'
+      ? { stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: moving, ...reply }), stderr: '', exitCode: 0 } : run(provider, args, options);
+    const items = elements.map(item => ({ id: item.selector, name: item.name, controlType: item.type, automationId: item.automationId, className: item.className, bounds: { x: item.x, y: item.y, width: item.width, height: item.height } }));
+    const { elementId, binding } = await f.backend.focused(window, undefined, items);
+    return [elementId, binding];
+  };
+  assert.deepEqual(await bindTo({ treeSelector: 'go' }), ['go', 'observed-control']);
+  assert.deepEqual(await bindTo({ treeSelector: 'go-2' }), ['go-2', 'observed-control'], 'a control with the same name is told apart');
+  for (const treeSelector of [undefined, null, 'gone', 7]) assert.deepEqual(await bindTo({ treeSelector }), [null, 'unresolved'], String(treeSelector));
+  assert.deepEqual(await bindTo({ treeSelector: 'go' }, [{ ...button, name: 'Stop' }]), [null, 'unresolved'], 'another name');
+  assert.deepEqual(await bindTo({ treeSelector: 'go' }, [{ ...button, type: 'Edit' }]), [null, 'unresolved'], 'another type');
+});
+test('a control that vanishes during a read is read again, input never is', async () => {
+  for (const [verb, times, code] of [['tree', 1], ['tree', 2], ['focus', 1], ['root', 1], ['tree', 3, 'stale_element']]) {
+    const f = fixture(), run = f.backend.supervisor.run; let left = times;
+    f.backend.supervisor.run = async (provider, args, options) => provider === 'bridge' && args[0] === verb && left-- > 0
+      ? { stdout: '', stderr: JSON.stringify({ error: { code: 'stale_element', message: 'gone' } }), exitCode: 1 } : run(provider, args, options);
+    const observed = f.backend.observe({ window, includeScreenshot: false });
+    if (code) await assert.rejects(observed, { code }); else assert.equal((await observed).focused.elementId, 'go', verb);
+  }
+  const f = fixture({ refuse: { keys: 'stale_element' } }), observation = await f.backend.observe({ window, includeScreenshot: false });
+  await assert.rejects(f.backend.act({ window, observation, action: { type: 'press_key', key: 'a' } }));
+  assert.equal(f.calls.filter(call => call.verb === 'keys').length, 1);
+});

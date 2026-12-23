@@ -85,12 +85,14 @@ test('a first action that is not sent keeps the single-action outcome', async t 
   assert.equal(result.outcome, 'not_dispatched'); assert.equal(result.sequence.completed, 0); assert.equal(c.sent.length, 0);
 });
 
+// The shape the controller passes on: windowId, not id or hwnd.
+const popup = (windowId, x, kind) => ({ windowId, kind, bounds: { x, y: 10, width: 40, height: 50 } });
 const at = { type: 'click', x: 35, y: 15 };
 const changes = {
   sequence_element_changed: [click('b'), { elements: [button('a', 0), button('b', 30, { name: 'Delete' }), button('c', 60)] }],
   sequence_point_changed: [at, { elements: [button('a', 0), button('menu', 30), button('c', 60)] }],
   sequence_window_moved: [at, { bounds: { x: 5, y: 0, width: 200, height: 100 } }],
-  sequence_popup_changed: [at, { relatedWindows: { available: true, windows: [{ id: '99', bounds: { x: 30, y: 10, width: 50, height: 50 } }] } }],
+  sequence_popup_changed: [at, { relatedWindows: { available: true, windows: [popup('99', 30, 'menu')] } }],
   sequence_modal_opened: [{ type: 'press_key', key: 'enter' }, { targetState: { enabled: false } }],
 };
 for (const [code, [next, state]] of Object.entries(changes)) test(`stops before the next input: ${code}`, async t => {
@@ -101,6 +103,23 @@ for (const [code, [next, state]] of Object.entries(changes)) test(`stops before 
   assert.ok(result.observationId, 'the state after the last input still authorizes one action'); assert.ok(result.summary);
 });
 
+const popups = (...windows) => ({ relatedWindows: { available: true, truncated: false, windows } });
+const popupCases = {
+  'a menu opened beside a position': [[], [popup('m', 150, 'menu')], at, true], 'a menu opened beside a control': [[], [popup('m', 150, 'menu')], click('b'), true],
+  'an unknown popup opened beside it': [[], [popup('m', 150, 'other')], at, true], 'one menu replaced by another': [[popup('m', 150, 'menu')], [popup('n', 150, 'menu')], at, true],
+  'a popup closed over the target': [[popup('m', 30, 'menu')], [], at, true], 'a tooltip opened over it': [[], [popup('t', 30, 'tooltip')], at, true],
+  'a tooltip opened elsewhere': [[], [popup('t', 150, 'tooltip')], at, false], 'a tooltip closed elsewhere': [[popup('t', 150, 'tooltip')], [], at, false],
+  'a tooltip closed elsewhere, control': [[popup('t', 150, 'tooltip')], [], click('b'), false], 'a menu closed elsewhere': [[popup('m', 150, 'menu')], [], at, false],
+  'nothing changed': [[popup('m', 150, 'menu')], [popup('m', 150, 'menu')], at, false], 'keys use no pointer': [[], [popup('m', 150, 'menu')], { type: 'press_key', key: 'enter' }, false],
+};
+for (const [name, [was, now, step, stops]] of Object.entries(popupCases)) test(`popup rule, ${stops ? 'stops' : 'runs'}: ${name}`, async t => {
+  const c = await setup(t, { after: n => popups(...(n ? now : was)) }), result = await c.act(click('a'), [step]);
+  assert.equal(result.error?.code, stops ? 'sequence_popup_changed' : undefined); assert.equal(c.sent.length, stops ? 1 : 2);
+});
+test('a shortened popup list cannot clear a step', async t => {
+  const c = await setup(t, { after: n => ({ relatedWindows: { available: true, truncated: true, windows: n ? [] : [popup('t', 150, 'tooltip')] } }) });
+  assert.equal((await c.act(click('a'), [at])).error.code, 'sequence_popup_changed');
+});
 test('a covering popup whose state cannot be read stops a position step', async t => {
   const c = await setup(t, { after: () => ({ relatedWindows: { available: false, code: 'x' } }) });
   assert.equal((await c.act(click('a'), [at])).error.code, 'sequence_popup_changed');

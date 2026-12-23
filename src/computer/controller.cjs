@@ -156,6 +156,19 @@ function elementDiff(before = [], after = []) {
     ...(added.length ? { added: added.slice(0, DIFF_LIMIT) } : {}), ...(removed.length ? { removed: removed.slice(0, DIFF_LIMIT) } : {}),
     ...(changed.length ? { changed: changed.slice(0, DIFF_LIMIT) } : {}), ...(truncated ? { truncated: true } : {}) };
 }
+// Whether popup windows changed in a way that matters to these positions. A menu or window that opened
+// always does: it takes the next click. A tooltip, or a popup that closed, only where it lies over one.
+function popupsChanged(before, fresh, points) {
+  const list = item => item.relatedWindows?.available === false ? null : item.relatedWindows?.windows ?? [];
+  const was = list(before), now = list(fresh), key = popup => String(popup.windowId);
+  if (!was || !now) return true;
+  const gone = was.filter(popup => !now.some(other => key(other) === key(popup))), opened = now.filter(popup => !was.some(other => key(other) === key(popup)));
+  // A list cut short cannot show that something closed or opened elsewhere.
+  if ((before.relatedWindows?.truncated || fresh.relatedWindows?.truncated) && (gone.length || opened.length)) return true;
+  if (opened.some(popup => popup.kind !== 'tooltip')) return true;
+  const over = (windows, origin, [x, y]) => windows.filter(({ bounds: box }) => !box || (origin.x + x >= box.x && origin.y + y >= box.y && origin.x + x < box.x + box.width && origin.y + y < box.y + box.height)).map(key).sort().join();
+  return points.some(point => over(was, before.bounds, point) !== over(now, fresh.bounds, point));
+}
 // Why a later step of a sequence must not run: what it was aimed at is no longer what the caller saw.
 // Returns an error to report, or null. Position steps are held to the control under the point and to
 // the same popups, because a menu opened by an earlier step can cover the place that was meant.
@@ -172,15 +185,16 @@ function sequenceChange(action, before, fresh, last, cover) {
   const points = action.type === 'drag' ? [[action.fromX, action.fromY], [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
   if (points.length) {
     if (!sameRect(before.bounds, fresh.bounds)) return stop('sequence_window_moved', 'The window moved or changed size, so the position no longer fits.');
-    const popups = item => item.relatedWindows?.available === false ? null : (item.relatedWindows?.windows ?? []).map(window => String(window.hwnd ?? window.id)).sort().join();
-    if (popups(fresh) === null || popups(before) !== popups(fresh)) return stop('sequence_popup_changed', 'A menu or popup opened or closed. Observe before using a position.');
     for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   }
+  // An open menu takes the next click even beside it, so this holds for a click on a control too.
+  const aimed = sequencePoints(action, fresh);
+  if (aimed.length && popupsChanged(before, fresh, aimed)) return stop('sequence_popup_changed', 'A menu or popup opened, or closed over the target of the next step. Observe before using the pointer.');
   // What lies on top at the place the pointer will go, read before the first input and again now. The
   // tree alone cannot tell: a menu drawn inside the window covers buttons that stay in the tree.
   if (cover?.before.every(Boolean) && cover.now) {
     if (cover.before.some((key, index) => key !== cover.now[index])) return stop('sequence_point_changed', 'Something else now lies over the target of the next step. Observe again.');
-  } else for (const [x, y] of sequencePoints(action, fresh)) {
+  } else for (const [x, y] of aimed) {
     const left = fresh.bounds.x + x, top = fresh.bounds.y + y, seen = new Set((before.elements ?? []).map(item => item.id));
     if ((fresh.elements ?? []).some(({ id, bounds: box, offscreen }) => !seen.has(id) && box && !offscreen && left >= box.x && top >= box.y && left < box.x + box.width && top < box.y + box.height))
       return stop('sequence_point_changed', 'A new control now lies at the target of the next step. Observe again.');

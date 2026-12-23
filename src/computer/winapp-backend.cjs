@@ -57,6 +57,7 @@ function duplicateGroup(element, keptParent) {
 const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
 
 // Bridge answers given before any effect, for which the pinned engine is asked instead.
+const SAFE_READS = new Set(['tree', 'root', 'focus']);
 const ENGINE_FALLBACK = new Set(['uia_not_served', 'input_not_served', 'capture_blank', 'capture_failed']);
 // Refusals the bridge's pointer verbs give only before their first input event.
 const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked']);
@@ -400,8 +401,15 @@ class WinappBackend {
   // without a ready native session, or when the bridge refused before any effect.
   async served(verb, window, signal, parameters = []) {
     if (!this.supervisor?.ready) return null;
-    try { return await this.bridge(verb, window, signal, parameters); }
-    catch (error) {
+    try {
+      // Reading sends nothing, so a control that vanished while the window was being read is read
+      // again. Without this an action that worked was reported as unknown.
+      for (let again = SAFE_READS.has(verb) ? 2 : 0; ; again--) {
+        try { return await this.bridge(verb, window, signal, parameters); }
+        catch (error) { if (!again || signal?.aborted || error?.code !== 'stale_element') throw error; }
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+    } catch (error) {
       if (!signal?.aborted && error instanceof BackendError && ENGINE_FALLBACK.has(error.code)) return null;
       throw error;
     }
