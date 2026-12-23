@@ -425,6 +425,15 @@ class WinappBackend {
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });
   }
+  // The identity of the control UI Automation finds on top at each screen point, null where there is none.
+  // Null as a whole when the bridge cannot tell; the caller then judges from the tree.
+  async elementsAt(window, points, { signal } = {}) {
+    const result = await this.served('at', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
+    if (!result) return null;
+    if (result.method !== 'uia-element-from-point' || !Array.isArray(result.points) || result.points.length !== points.length
+      || result.points.some((item, index) => !object(item) || item.x !== points[index].x || item.y !== points[index].y)) return null;
+    return result.points.map(item => typeof item.key === 'string' && item.key ? item.key : null);
+  }
   async identities(windows, signal) {
     const args = ['identities', ...windows.map(window => `${id(window.id)}:${window.pid}`)];
     const result = this.supervisor?.ready
@@ -710,7 +719,8 @@ class WinappBackend {
           && (!native.className || item.className === native.className);
         // The chain target is the element winapp resolved from this focus selector in this capture.
         const resolved = chainTarget !== undefined && item.id === chainTarget && nativeBounds && sameBounds(item.bounds, nativeBounds);
-        return (exactSelector || automationIdentity || resolved) && item.name === focused.name && item.controlType === focused.controlType;
+        const sameControl = typeof result.treeSelector === 'string' && item.id === result.treeSelector;
+        return (exactSelector || automationIdentity || resolved || sameControl) && item.name === focused.name && item.controlType === focused.controlType;
       });
       // get-focused generates a transient selector while inspect can use AutomationId. Bind only a
       // unique same-control match from this capture; a shared label alone never identifies focus.

@@ -159,7 +159,7 @@ function elementDiff(before = [], after = []) {
 // Why a later step of a sequence must not run: what it was aimed at is no longer what the caller saw.
 // Returns an error to report, or null. Position steps are held to the control under the point and to
 // the same popups, because a menu opened by an earlier step can cover the place that was meant.
-function sequenceChange(action, before, fresh, last) {
+function sequenceChange(action, before, fresh, last, cover) {
   const stop = (code, message) => Object.assign(fail(code, message), { details: { outcome: 'not_dispatched' } });
   if (!before || !fresh) return stop('stale_observation', 'No fresh observation is available for the next step.');
   if (last?.ownedModal || fresh.targetState?.enabled === false) return stop('sequence_modal_opened', 'A dialog opened. Observe it before the next step.');
@@ -176,7 +176,23 @@ function sequenceChange(action, before, fresh, last) {
     if (popups(fresh) === null || popups(before) !== popups(fresh)) return stop('sequence_popup_changed', 'A menu or popup opened or closed. Observe before using a position.');
     for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   }
+  // What lies on top at the place the pointer will go, read before the first input and again now. The
+  // tree alone cannot tell: a menu drawn inside the window covers buttons that stay in the tree.
+  if (cover?.before.every(Boolean) && cover.now) {
+    if (cover.before.some((key, index) => key !== cover.now[index])) return stop('sequence_point_changed', 'Something else now lies over the target of the next step. Observe again.');
+  } else for (const [x, y] of sequencePoints(action, fresh)) {
+    const left = fresh.bounds.x + x, top = fresh.bounds.y + y, seen = new Set((before.elements ?? []).map(item => item.id));
+    if ((fresh.elements ?? []).some(({ id, bounds: box, offscreen }) => !seen.has(id) && box && !offscreen && left >= box.x && top >= box.y && left < box.x + box.width && top < box.y + box.height))
+      return stop('sequence_point_changed', 'A new control now lies at the target of the next step. Observe again.');
+  }
   return null;
+}
+// Where a step puts the pointer, in window-local pixels: its positions, or the middle of the control it clicks.
+function sequencePoints(action, observation) {
+  if (action.type === 'drag') return [[action.fromX, action.fromY], [action.toX, action.toY]];
+  if (action.x !== undefined) return [[action.x, action.y]];
+  const box = action.type === 'click' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
+  return box ? [[Math.round(box.x + box.width / 2) - observation.bounds.x, Math.round(box.y + box.height / 2) - observation.bounds.y]] : [];
 }
 // Smallest onscreen element that contains a window-local point.
 function elementAt(observation, x, y) {
@@ -483,13 +499,27 @@ function createComputerController(options = {}) {
       const { expectedFocusElementId, ...grounded } = action; // focus is checked when the step runs
       validateAction(grounded, base);
     }
+    // The identity of whatever is on top at these places, or null when the backend cannot tell.
+    const topmost = async (points, seen) => {
+      if (!points.length || typeof backend.elementsAt !== 'function') return null;
+      try { return await backend.elementsAt(session.window, points.map(([x, y]) => ({ x: seen.bounds.x + x, y: seen.bounds.y + y })), { signal }); }
+      catch (error) { if (signal?.aborted) throw error; return null; }
+    };
+    const aims = base ? actions.map((action, index) => index ? sequencePoints(action, base) : []) : [];
+    const tops = await topmost(aims.flat(), base);
     const steps = [];
     let observationId = request.observationId, last;
     for (const [index, action] of actions.entries()) {
       const final = index === actions.length - 1;
       let changed;
       try {
-        if (index) { changed = sequenceChange(action, base, session.observation?.result, last); if (changed) throw changed; }
+        if (index) {
+          const seen = session.observation?.result, points = seen && aims[index]?.length ? sequencePoints(action, seen) : [];
+          const from = aims.slice(0, index).flat().length;
+          const cover = tops && points.length ? { before: tops.slice(from, from + aims[index].length), now: await topmost(points, seen) } : null;
+          changed = sequenceChange(action, base, seen, last, cover);
+          if (changed) throw changed;
+        }
         last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base);
       } catch (error) {
         if (!index) throw error; // nothing was sent: the same rejection as a single action

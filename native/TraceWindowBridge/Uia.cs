@@ -248,7 +248,15 @@ internal static partial class Program
             return focused is not null && FocusBelongs(focused, hwnd, pid) ? ReadNode(focused) : null;
         });
         Guard(hwnd, pid);
-        WriteUia(new { hwnd = hwnd.ToString(), pid, hasFocus = node is not null, element = node });
+        WriteUia(new { hwnd = hwnd.ToString(), pid, hasFocus = node is not null, element = node, treeSelector = node is null ? null : KeptSelector(hwnd, node) });
+    }
+    // The id the last tree gave this same control, by UI Automation's own identity. Bounds cannot show
+    // that while a menu slides open: they differ between two reads.
+    private static string? KeptSelector(nint hwnd, UiaNode node)
+    {
+        if (kept.All is null || kept.Hwnd != hwnd || node.Element?.GetCachedPropertyValue(UiaRuntimeId) is not int[] identity) return null;
+        var same = kept.All.Where(item => item.Slug == node.Slug && item.Element?.GetCachedPropertyValue(UiaRuntimeId) is int[] other && other.SequenceEqual(identity)).Take(2).ToList();
+        return same.Count == 1 ? same[0].Selector : null;
     }
     private static bool FocusBelongs(IUIAutomationElement focused, nint hwnd, uint pid)
     {
@@ -319,6 +327,33 @@ internal static partial class Program
         bool? matches = null;
         try { if (pattern.CurrentValue is { } now) matches = now.ReplaceLineEndings("\n") == args[6].ReplaceLineEndings("\n"); } catch (Exception) { }
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "ValuePattern", performed = true, operation = "value", valueMatches = matches });
+    }
+
+    // Usage: at <HWND> <PID> <x> <y> [<x> <y>]... (1-32 physical screen points). Read-only: the control UI
+    // Automation finds on top at each point. A tree cannot tell that: a menu drawn inside the window lies
+    // over buttons that stay in the tree with their bounds. The key is the control's identity.
+    private static void ElementsAt(string[] args)
+    {
+        if (args.Length is < 5 or > 67 || args.Length % 2 == 0) throw new BridgeException("invalid_arguments", "Usage: at <HWND> <PID> <x> <y> [<x> <y>]... with one to 32 points.");
+        var points = new List<Point>();
+        for (var i = 3; i < args.Length; i += 2)
+        {
+            if (!int.TryParse(args[i], out var x) || !int.TryParse(args[i + 1], out var y)) throw new BridgeException("invalid_arguments", "Points must be integer physical screen coordinates.");
+            points.Add(new Point { X = x, Y = y });
+        }
+        SetProcessDpiAwarenessContext(new nint(-4));
+        var (hwnd, pid) = UiaTarget(args, args.Length);
+        var request = UiaCache(ScopeElement, UiaRuntimeId, UiaControlType, UiaName);
+        var found = Uia(() => points.Select(point =>
+        {
+            var element = Automation.ElementFromPointBuildCache(point, request);
+            if (element?.GetCachedPropertyValue(UiaRuntimeId) is not int[] runtimeId) return (object)new { x = point.X, y = point.Y };
+            var type = element.CachedControlType - 50000;
+            var name = element.CachedName ?? "";
+            return new { x = point.X, y = point.Y, key = string.Join('.', runtimeId), type = type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown", name = name.Length > 120 ? name[..120] : name };
+        }).ToList());
+        Guard(hwnd, pid);
+        WriteUia(new { hwnd = hwnd.ToString(), pid, method = "uia-element-from-point", points = found });
     }
 
     // The one enabled element args name: id [3], control type [4] and name [5] as observed.
@@ -424,7 +459,7 @@ internal static partial class Program
     {
         void CompareElements(); void CompareRuntimeIds(); void GetRootElement(); void ElementFromHandle(); void ElementFromPoint(); void GetFocusedElement(); void GetRootElementBuildCache();
         IUIAutomationElement? ElementFromHandleBuildCache(nint hwnd, IUIAutomationCacheRequest request);
-        void ElementFromPointBuildCache();
+        IUIAutomationElement? ElementFromPointBuildCache(Point point, IUIAutomationCacheRequest request);
         IUIAutomationElement? GetFocusedElementBuildCache(IUIAutomationCacheRequest request);
         void CreateTreeWalker(); void ControlViewWalker(); void ContentViewWalker();
         IUIAutomationTreeWalker RawViewWalker { get; }

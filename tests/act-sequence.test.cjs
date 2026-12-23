@@ -11,7 +11,7 @@ const button = (id, x, extra = {}) => ({ id, name: `Button ${id}`, controlType: 
 const click = elementId => ({ type: 'click', elementId });
 
 // `after(n)` changes what the window shows once n inputs were sent; `fail(n)` makes input n fail.
-async function setup(t, { after = () => ({}), fail = () => null } = {}) {
+async function setup(t, { after = () => ({}), fail = () => null, on } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-sequence-'));
   const window = { id: '7', pid: 9, processName: 'app', title: 'App' };
   const sent = [], pictures = [];
@@ -25,6 +25,7 @@ async function setup(t, { after = () => ({}), fail = () => null } = {}) {
     },
     act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type }; },
     close: async () => {},
+    ...(on ? { elementsAt: async (_, points) => points.map(({ x }) => on(x, sent.length)) } : {}),
   };
   const abort = new AbortController();
   const controller = createComputerController({ backend, runtimeDirectory: directory, observationTtlMs: 60000,
@@ -105,6 +106,33 @@ test('a covering popup whose state cannot be read stops a position step', async 
   assert.equal((await c.act(click('a'), [at])).error.code, 'sequence_popup_changed');
 });
 
+// A menu drawn inside the window: the buttons under it stay in the tree with their bounds.
+const menu = { elements: [button('a', 0), button('b', 30), button('c', 60), { id: 'row', name: 'Row', controlType: 'ListItem', enabled: true, offscreen: false, bounds: { x: 0, y: 0, width: 200, height: 100 } }] };
+for (const [name, step] of [['a position', { type: 'click', x: 40, y: 20 }], ['a control', click('b')]]) {
+  test(`a menu inside the window stops a step at ${name} it covers, by the hit test and by the tree alone`, async t => {
+    for (const on of [(x, sent) => sent ? 'row' : `button-${x}`, undefined]) {
+      const { act, sent } = await setup(t, { on, after: n => n ? menu : {} });
+      const result = await act(click('a'), [step]);
+      assert.equal(result.outcome, 'partial');
+      assert.equal(result.error.code, 'sequence_point_changed');
+      assert.equal(sent.length, 1);
+    }
+  });
+}
+test('the hit test decides over the tree: a new control that is not on top does not stop a step', async t => {
+  const { act, sent } = await setup(t, { on: x => `button-${x}`, after: n => n ? menu : {} });
+  assert.equal((await act(click('a'), [click('b')])).outcome, 'completed');
+  assert.equal(sent.length, 2);
+});
+test('invoke needs no pointer, so a cover does not stop it', async t => {
+  const { act, sent } = await setup(t, { on: (x, n) => n ? 'row' : `button-${x}`, after: n => n ? menu : {} });
+  assert.equal((await act(click('a'), [{ type: 'invoke', elementId: 'b' }])).outcome, 'completed');
+  assert.equal(sent.length, 2);
+});
+test('no answer for a place falls back to the tree', async t => {
+  const { act } = await setup(t, { on: () => null });
+  assert.equal((await act(click('a'), [click('b'), { type: 'click', x: 70, y: 20 }])).outcome, 'completed');
+});
 test('an unusable later action is refused before anything is sent', async t => {
   const c = await setup(t);
   for (const bad of [click('missing'), { type: 'nope' }, { type: 'click', x: 900, y: 1 }]) await assert.rejects(c.act(click('a'), [bad]), error => error.details.outcome === 'not_dispatched');
