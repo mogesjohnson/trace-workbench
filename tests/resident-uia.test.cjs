@@ -94,3 +94,55 @@ test('winapp types only when the bridge sent nothing; a failure after that is un
     assert.deepEqual([sent(failed, 'keys').length, sent(failed, 'send-keys').length], [1, 0]);
   }
 });
+
+// Before an action the bridge reads only the observed control again (targeted). Any doubt reads the whole tree.
+const withRoot = (f, element, extra = {}) => { const run = f.backend.supervisor.run;
+  f.backend.supervisor.run = async (provider, args, options) => { const result = await run(provider, args, options);
+    return provider === 'bridge' && args[0] === 'root' && args.length === 4 ? { stdout: JSON.stringify({ hwnd: '1234', pid: 456, bounds: rect, className: 'App', element, ...extra }), stderr: '', exitCode: 0 } : result; };
+  return f; };
+const treesDuring = async (f, action, change = observation => observation) => {
+  const observation = change(await f.backend.observe({ window, includeScreenshot: false })), before = f.calls.filter(call => call.verb === 'tree').length;
+  const result = await f.backend.act({ window, observation, action }).catch(error => error);
+  return { result, trees: f.calls.filter(call => call.verb === 'tree').length - before };
+};
+test('an unchanged control is checked without reading the whole tree again', async () => {
+  const { result, trees } = await treesDuring(withRoot(fixture(), { ...button }), { type: 'invoke', elementId: 'go' });
+  assert.equal(result.performed, true); assert.equal(trees, 0);
+});
+test('a changed name, type or visibility, a missing control and an unserved check all read the whole tree', async () => {
+  for (const element of [{ ...button, name: 'Delete' }, { ...button, type: 'CheckBox' }, { ...button, isOffscreen: true }, { ...button, selector: 'other' }, null]) {
+    assert.equal((await treesDuring(withRoot(fixture(), element), { type: 'click', elementId: 'go' })).trees, 1, JSON.stringify(element));
+  }
+  assert.equal((await treesDuring(fixture({ refuse: { root: 'uia_not_served' } }), { type: 'click', elementId: 'go' }).catch(() => ({ trees: 1 }))).trees, 1);
+});
+test('a control that lost its place in the tree is refused before input', async () => {
+  const f = withRoot(fixture(), null), run = f.backend.supervisor.run; let gone = false;
+  f.backend.supervisor.run = async (provider, args, options) => { const result = await run(provider, args, options); if (!(gone && args[0] === 'tree')) return result;
+    const value = JSON.parse(result.stdout); value.windows[0].elements[0].children = []; return { ...result, stdout: JSON.stringify(value) }; };
+  const { result } = await treesDuring(f, { type: 'click', elementId: 'go' }, observation => { gone = true; return observation; });
+  assert.equal(result.code, 'stale_element'); assert.equal(f.seen('bridge').includes('click'), false);
+});
+test('keys in a Windows confirmation class are judged on the whole tree', async () => {
+  for (const className of ['#32770', 'OperationStatusWindow']) {
+    assert.equal((await treesDuring(withRoot(fixture(), { ...button }, { className }), { type: 'press_key', key: 'escape' })).trees, 1, className);
+  }
+});
+test('focus that moved away from the observed control is refused before a key is sent', async () => {
+  const f = withRoot(fixture(), { ...button }), run = f.backend.supervisor.run; let moved = false;
+  f.backend.supervisor.run = async (provider, args, options) => moved && args[0] === 'focus'
+    ? { stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: { ...button, selector: 'root', type: 'Window', name: '', ...rect } }), stderr: '', exitCode: 0 } : run(provider, args, options);
+  const { result, trees } = await treesDuring(f, { type: 'press_key', key: 'a' }, observation => { moved = true; return observation; });
+  assert.match(result.code, /^focus_/); assert.equal(trees, 1); assert.equal(f.seen('bridge').includes('keys'), false);
+});
+test('set_value goes to the bridge once, falls back only when nothing was written, and is unknown after a failed write', async () => {
+  const value = { type: 'set_value', elementId: 'go', value: 'x' }, serve = f => { const run = f.backend.supervisor.run;
+    f.backend.supervisor.run = async (provider, args, options) => { const result = await run(provider, args, options);
+      return provider === 'bridge' && args[0] === 'value' && !result.exitCode ? { ...result, stdout: JSON.stringify({ hwnd: '1234', pid: 456, performed: true, operation: 'value' }) } : result; }; return f; };
+  const ok = serve(fixture()), done = await treesDuring(ok, value);
+  assert.equal(done.result.engine, 'public-uia'); assert.equal(ok.seen('winapp').includes('set-value'), false);
+  assert.deepEqual(ok.calls.find(call => call.verb === 'value').args.slice(1), ['1234', '456', 'go', 'Button', 'Go', 'x']);
+  assert.equal(ok.calls.find(call => call.verb === 'value').options.mutating, true);
+  const older = fixture({ refuse: { value: 'uia_not_served' } }); await treesDuring(older, value); assert.equal(older.seen('winapp').includes('set-value'), true);
+  const broken = fixture({ refuse: { value: 'set_value_failed' } }), failed = await treesDuring(broken, value);
+  assert.equal(failed.result.code, 'set_value_failed'); assert.notEqual(failed.result.details?.outcome, 'not_dispatched'); assert.equal(broken.seen('winapp').includes('set-value'), false);
+});

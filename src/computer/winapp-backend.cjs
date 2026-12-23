@@ -387,7 +387,7 @@ class WinappBackend {
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || verb === 'invoke' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
       ? this.supervisor.run('bridge', args, { signal, timeoutMs: verb === 'keys' ? 15000 : 10000, mutating })
@@ -551,16 +551,22 @@ class WinappBackend {
   async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false } = {}) {
     const scoped = rootElementId !== undefined;
     const read = async (args, missing) => {
-      const result = (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
+      const result = part ?? (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
         ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
       return entry;
     };
-    const windowEntry = scoped ? await read(['--depth', '1'], 'Exact target UIA root was not returned.') : null;
     // winapp 0.7.1 can answer an unresolved selector with the window root, or fail with a generic
     // error. A subtree read therefore counts only when its single top node is the requested element.
     const scopeLost = () => fail('element_not_found', 'The scope root is not in this window now. Observe without rootElementId.');
+    let part = null;
+    if (scoped) {
+      try { part = await this.served('tree', window, signal, [String(depth), selector(rootElementId)]); }
+      catch (error) { if (signal?.aborted || error.code !== 'element_not_found') throw error; scopeLost(); }
+      if (part && !object(part.window)) fail('invalid_native_response', 'Exact target UIA root was not returned.');
+    }
+    const windowEntry = !scoped ? null : part ? { elements: [part.window] } : await read(['--depth', '1'], 'Exact target UIA root was not returned.');
     const deep = ['--depth', String(depth)];
     let entry;
     if (scoped) {
@@ -641,7 +647,8 @@ class WinappBackend {
   }
   // Root-first UIA chain from the window root to the element the selector resolves to.
   async ancestors(window, signal, nativeSelector) {
-    const result = await this.command('inspect', ['-w', id(window.id), '--ancestors', '--', selector(nativeSelector)], signal);
+    const result = await this.served('tree', window, signal, ['path', selector(nativeSelector)])
+      ?? await this.command('inspect', ['-w', id(window.id), '--ancestors', '--', selector(nativeSelector)], signal);
     const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
     if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || entry.elements.length !== 1) fail('invalid_native_response', 'Focus ancestor chain was not returned for the exact target.');
     const chain = [];
@@ -1060,8 +1067,12 @@ class WinappBackend {
     progress.primary = true;
     let result, invokedByBridge = false, typedByBridge = false;
     try {
-      const target = action.type === 'invoke' ? fresh.elements.find(element => element.id === action.elementId) : null;
-      if (target && target.name.length <= 1024 && !target.name.includes('\0')) result = await this.served('invoke', window, signal, [target.id, target.controlType, target.name]);
+      const target = action.type === 'invoke' || action.type === 'set_value' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      if (target && target.name.length <= 1024 && !target.name.includes('\0')) {
+        result = action.type === 'invoke' ? await this.served('invoke', window, signal, [target.id, target.controlType, target.name])
+          : await this.served('value', window, signal, [target.id, target.controlType, target.name, action.value]);
+        if (action.type === 'set_value' && result && (result.performed !== true || result.operation !== 'value')) fail('invalid_native_response', 'Value receipt did not confirm the write.', { outcome: 'unknown' });
+      }
       invokedByBridge = Boolean(result);
       if (keyArgs) { result = await this.served('keys', window, signal, keyArgs); typedByBridge = Boolean(result); }
       result ??= pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)

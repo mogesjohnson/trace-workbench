@@ -15,7 +15,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
     // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "value", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -74,6 +74,7 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "root") { InspectRoot(args); return 0; }
             if (args.Length > 0 && args[0] == "focus") { FocusedElement(args); return 0; }
             if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
+            if (args.Length > 0 && args[0] == "value") { SetElementValue(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
             if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
@@ -381,7 +382,11 @@ internal static partial class Program
             if (sent > 0)
             {
                 Thread.Sleep(15);
-                if (GetForegroundWindow() != hwnd) throw new BridgeException("foreground_lost", "The window lost the foreground while text was being sent; part of it was delivered.");
+                if (GetForegroundWindow() is var front && front != hwnd)
+                {
+                    GetWindowThreadProcessId(front, out var frontPid);
+                    throw new BridgeException("foreground_lost", $"The window lost the foreground while text was being sent; part of it was delivered. In front now: {(front == 0 ? "no window" : $"{ClassName(front)} of process {frontPid}")}.");
+                }
             }
             if (SendInput((uint)batch.Count, batch.ToArray(), Marshal.SizeOf<Input>()) != batch.Count)
                 throw new BridgeException("input_rejected", "Windows accepted only part or none of the key sequence.");

@@ -9,7 +9,7 @@ const { schema: skillBundleSchema } = require('../../skills/trace-computer-use/m
 const { SUPERVISOR_VERSION } = require('./supervisor.cjs');
 const { DesktopLease } = require('./lease.cjs');
 const { ActivityIndicator } = require('./activity-indicator.cjs');
-const { validateAction, actionSupport, compactSupport, coordinateContract } = require('./action-contract.cjs');
+const { parseAction, validateAction, actionSupport, compactSupport, coordinateContract } = require('./action-contract.cjs');
 const { createObservationMetrics, measure, count } = require('./observation-metrics.cjs');
 const { parseCaptureKeepLast, createCaptureRetention } = require('./capture-retention.cjs');
 const { downscalePng, DEFAULT_MAX_EDGE } = require('./png-scale.cjs');
@@ -53,6 +53,8 @@ function defaultRuntimeDirectory() {
 }
 
 const DEFAULT_DEPTH = 8;
+// Further actions one act may carry in `then`.
+const SEQUENCE_LIMIT = 15;
 function validateDepth(depth) {
   if (depth === undefined) return DEFAULT_DEPTH;
   if (!Number.isInteger(depth) || depth < 1 || depth > 32) throw fail('invalid_depth', 'accessibilityDepth must be an integer from 1 to 32.');
@@ -153,6 +155,39 @@ function elementDiff(before = [], after = []) {
   return { counts: { added: added.length, removed: removed.length, changed: changed.length },
     ...(added.length ? { added: added.slice(0, DIFF_LIMIT) } : {}), ...(removed.length ? { removed: removed.slice(0, DIFF_LIMIT) } : {}),
     ...(changed.length ? { changed: changed.slice(0, DIFF_LIMIT) } : {}), ...(truncated ? { truncated: true } : {}) };
+}
+// Why a later step of a sequence must not run: what it was aimed at is no longer what the caller saw.
+// Returns an error to report, or null. Position steps are held to the control under the point and to
+// the same popups, because a menu opened by an earlier step can cover the place that was meant.
+function sequenceChange(action, before, fresh, last) {
+  const stop = (code, message) => Object.assign(fail(code, message), { details: { outcome: 'not_dispatched' } });
+  if (!before || !fresh) return stop('stale_observation', 'No fresh observation is available for the next step.');
+  if (last?.ownedModal || fresh.targetState?.enabled === false) return stop('sequence_modal_opened', 'A dialog opened. Observe it before the next step.');
+  if (last?.scopeLost) return stop('sequence_scope_lost', 'The observed part of the window is gone. Observe again.');
+  const same = (a, b) => a?.id === b?.id && a?.name === b?.name && a?.controlType === b?.controlType;
+  if (action.elementId !== undefined) {
+    const was = (before.elements ?? []).filter(item => item.id === action.elementId), now = (fresh.elements ?? []).filter(item => item.id === action.elementId);
+    if (was.length !== 1 || now.length !== 1 || !same(was[0], now[0])) return stop('sequence_element_changed', 'The control for the next step is gone, renamed or no longer unique.');
+  }
+  const points = action.type === 'drag' ? [[action.fromX, action.fromY], [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
+  if (points.length) {
+    if (!sameRect(before.bounds, fresh.bounds)) return stop('sequence_window_moved', 'The window moved or changed size, so the position no longer fits.');
+    const popups = item => item.relatedWindows?.available === false ? null : (item.relatedWindows?.windows ?? []).map(window => String(window.hwnd ?? window.id)).sort().join();
+    if (popups(fresh) === null || popups(before) !== popups(fresh)) return stop('sequence_popup_changed', 'A menu or popup opened or closed. Observe before using a position.');
+    for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
+  }
+  return null;
+}
+// Smallest onscreen element that contains a window-local point.
+function elementAt(observation, x, y) {
+  const left = observation.bounds.x + x, top = observation.bounds.y + y;
+  let found;
+  for (const item of observation.elements ?? []) {
+    const box = item.bounds;
+    if (!box || item.offscreen || left < box.x || top < box.y || left >= box.x + box.width || top >= box.y + box.height) continue;
+    if (!found || box.width * box.height <= found.bounds.width * found.bounds.height) found = item;
+  }
+  return found;
 }
 function actSummary(before, fresh) {
   const titleChanged = before.window?.title !== fresh.window?.title;
@@ -339,6 +374,142 @@ function createComputerController(options = {}) {
     session.window = current; session.observation = null;
     await record(session, { type: 'modal_followed', windowId: current.id, pid: current.pid });
   }
+  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline) {
+    if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
+    const session = getSession(sessionId);
+    signal = markedSignal(signal);
+    await lease.assert(sessionId);
+    const observation = session.observation;
+    // These guards run before backend.act. Preserve that proof on the rejected
+    // promise; the public MCP boundary must not infer dispatch from a code name.
+    if (!observation || observation.id !== observationId) throw Object.assign(fail('stale_observation', 'Use the latest observationId. Every action consumes it.'), { details: { outcome: 'not_dispatched' } });
+    if (now() - observation.observedAtMs > observationTtlMs) {
+      session.observation = null;
+      throw Object.assign(fail('stale_observation', 'Observation expired. Observe again before input.'), { details: { outcome: 'not_dispatched' } });
+    }
+    const checked = validateAction(action, observation.result);
+    session.observation = null;
+    await currentWindow(session, signal);
+    signal.throwIfAborted();
+    const actionId = randomUUID();
+    await record(session, { type: 'action_started', actionId, observationId, actionType: checked.type });
+    let nativeCompleted = false, nativeResult;
+    try {
+      signal.throwIfAborted();
+      indicator.assertActive();
+      nativeResult = await backend.act({ window: session.window, observation: observation.snapshot, action: checked, signal });
+      nativeCompleted = true;
+      // The fresh observation always runs server-side so the next action has authority. Only
+      // `full` returns it; it keeps the consumed observation's depth, offscreen, scope and image setting.
+      const snapshot = observation.snapshot;
+      const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
+        includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
+        screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true });
+      const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
+      let fresh, scopeLost = false;
+      try { fresh = await refresh(scope); }
+      catch (error) {
+        // The action can remove its own scope root (a closed pane or dialog). Refresh the whole
+        // window once instead; the input has already been sent.
+        if (scope.rootElementId === undefined || error.code !== 'element_not_found' || signal.aborted) throw error;
+        const { rootElementId, ...unscoped } = scope;
+        fresh = await refresh(unscoped); scopeLost = true;
+      }
+      // Typed text the control does not show is unknown, but the act still returns the fresh
+      // observation so the control can be read and the next action is authorized without another observe.
+      const missing = checked.type === 'type_text' && nativeResult?.textDelivery?.status === 'missing' ? textShortfall(nativeResult.textDelivery, checked.text.length) : undefined;
+      if (missing) nativeResult = (({ textDelivery, ...rest }) => rest)(nativeResult);
+      await record(session, missing ? { type: 'action_unknown', actionId, errorCode: 'text_not_delivered', observationId: fresh.observationId }
+        : { type: 'action_completed', actionId, observationId: fresh.observationId });
+      await retainCapture(session, fresh, signal);
+      const completed = missing ? { actionId, outcome: 'unknown', error: missing, verification: 'fresh_observation', ...(scopeLost ? { scopeLost: true } : {}),
+        nextStep: 'Read the control before typing again. It may have dropped part of the input or changed it (autocorrect, an input mask, a length limit).' }
+        : { actionId, outcome: 'completed', verification: 'fresh_observation', ...(scopeLost ? { scopeLost: true } : {}) };
+      await reportModal(session, fresh, signal);
+      const modal = fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {};
+      if (returnObservation === 'full') return { ...completed, nativeResult, observation: fresh };
+      if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...modal };
+      return { ...completed, nativeResult, observationId: fresh.observationId, summary: actSummary(baseline ?? observation.result, fresh), ...modal };
+    } catch (error) {
+      session.observation = null;
+      // Input was sent and the refresh failed because the window itself is gone (Save, Close, OK).
+      // This is a distinct, expected outcome rather than an internal error.
+      if (nativeCompleted && !signal.aborted && !safeError(error).inputRecoveryRequired && await targetClosed(session, signal)) {
+        await record(session, { type: 'action_target_closed', actionId }).catch(() => {});
+        // A followed modal closed: the session returns to the window that owned it.
+        const owner = session.owners?.at(-1);
+        if (owner) {
+          session.owners = session.owners.slice(0, -1); session.window = owner;
+          const snapshot = observation.snapshot;
+          const fresh = await observeInternal(session, signal, { depth: snapshot.depth, mode: 'full', includeOffscreen: snapshot.includeOffscreen === true,
+            metrics: snapshot.metrics === true, screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
+            screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true });
+          await record(session, { type: 'modal_returned', windowId: owner.id, observationId: fresh.observationId });
+          await retainCapture(session, fresh, signal);
+          await reportModal(session, fresh, signal);
+          const returned = { actionId, outcome: 'target_closed_after_dispatch', verification: 'window_closed', returnedToOwner: true, windowId: owner.id };
+          if (returnObservation === 'full') return { ...returned, nativeResult, observation: fresh };
+          return { ...returned, observationId: fresh.observationId, ...(fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {}),
+            ...(returnObservation === 'summary' ? { nativeResult, summary: { elementCount: fresh.elements.length, focused: compactFocus(fresh.focused),
+              title: short(fresh.window?.title), targetState: fresh.targetState } } : {}) };
+        }
+        return { actionId, outcome: 'target_closed_after_dispatch', verification: 'window_closed', nativeResult,
+          nextStep: 'The input was sent and the session window then closed. Close this session; list windows to continue in another window.' };
+      }
+      const outcome = !nativeCompleted && error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+      await record(session, { type: outcome === 'not_dispatched' ? 'action_not_dispatched' : 'action_unknown', actionId, errorCode: error.code ?? 'backend_error' }).catch(() => {});
+      const projected = safeError(error);
+      if (nativeCompleted && projected.outcome === 'not_dispatched') projected.outcome = 'unknown';
+      if (outcome === 'not_dispatched' && !indicator.signal.aborted && !projected.inputRecoveryRequired) {
+        return { actionId, outcome, error: projected, nextStep: 'The requested input was not sent. Observe again and resolve the reported condition before at most one new attempt.' };
+      }
+      return { actionId, outcome, error: projected, nextStep: indicator.signal.aborted
+        ? 'The visible activity marker was lost. Input is stopped. Verify the action outcome and input cleanup, then close the session before reopening; do not replay automatically.'
+        : projected.inputRecoveryRequired
+        ? 'Input is quarantined. Check the owned input process and button state before restarting TRACE; observation alone does not clear this condition.'
+        : 'Observe the window before deciding whether to retry. The input may have occurred.' };
+    }
+  }
+  async function performSequence({ then, returnObservation = 'summary', ...request }, signal) {
+    const refuse = (code, message) => { throw Object.assign(fail(code, message), { details: { outcome: 'not_dispatched' } }); };
+    if (!RETURN_OBSERVATIONS.includes(returnObservation)) refuse('invalid_argument', 'returnObservation must be full, summary or none.');
+    if (!Array.isArray(then) || !then.length || then.length > SEQUENCE_LIMIT) refuse('invalid_argument', `then must list 1 to ${SEQUENCE_LIMIT} further actions.`);
+    const actions = [request.action, ...then].map(parseAction);
+    const session = getSession(request.sessionId);
+    const base = session.observation?.id === request.observationId ? session.observation.result : undefined;
+    // A later step may only name what the caller has already seen, so refuse before the first input.
+    if (base) for (const action of actions.slice(1)) {
+      const { expectedFocusElementId, ...grounded } = action; // focus is checked when the step runs
+      validateAction(grounded, base);
+    }
+    const steps = [];
+    let observationId = request.observationId, last;
+    for (const [index, action] of actions.entries()) {
+      const final = index === actions.length - 1;
+      let changed;
+      try {
+        if (index) { changed = sequenceChange(action, base, session.observation?.result, last); if (changed) throw changed; }
+        last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base);
+      } catch (error) {
+        if (!index) throw error; // nothing was sent: the same rejection as a single action
+        const outcome = error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
+        last = { outcome, error: safeError(error), nextStep: 'Earlier steps were sent. Continue from the current state; never repeat the whole sequence.' };
+      }
+      steps.push({ type: action.type, outcome: last.outcome });
+      if (last.outcome !== 'completed') break;
+      observationId = last.observationId ?? last.observation?.observationId;
+    }
+    const completed = steps.filter(step => step.outcome === 'completed').length;
+    const sequence = { requested: actions.length, completed, steps };
+    if (completed === actions.length) return { ...last, sequence };
+    // The last fresh observation still authorizes one action when the stop came from a check here.
+    const live = session.observation;
+    // not_dispatched describes only the failed step; the sequence as a whole did send input.
+    const outcome = last.outcome === 'not_dispatched' && completed ? 'partial' : last.outcome;
+    return { ...last, outcome, sequence: { ...sequence, stoppedAt: steps.length - 1 },
+      ...(live ? { observationId: live.id, ...(returnObservation === 'none' || !base ? {} : { summary: actSummary(base, live.result) }) } : {}) };
+  }
   async function record(session, event) {
     // No typed text, values, screenshots, or full window inventory in the journal.
     await fs.appendFile(path.join(session.directory, 'events.jsonl'), `${JSON.stringify({ at: new Date(now()).toISOString(), sessionId: session.id, ...event })}\n`);
@@ -506,7 +677,7 @@ function createComputerController(options = {}) {
           observationModes: { default: 'full', actionable: ['full'], evidenceOnly: ['accessibility', 'screenshot'], screenshotRequiresReadableUiaRoot: false,
             screenshotModes: { values: [...SCREENSHOT_MODES], default: 'full', actionableWithout: true, scaledMaxEdge: DEFAULT_MAX_EDGE } },
           observationScope: { rootElementId: true, interactiveOnly: true },
-          actResult: { returnObservation: [...RETURN_OBSERVATIONS], default: 'summary', diffLimit: DIFF_LIMIT, closedTargetOutcome: 'target_closed_after_dispatch' },
+          actResult: { returnObservation: [...RETURN_OBSERVATIONS], default: 'summary', diffLimit: DIFF_LIMIT, closedTargetOutcome: 'target_closed_after_dispatch', sequence: { field: 'then', maxFurtherActions: SEQUENCE_LIMIT, stopsAtFirstFailure: true } },
           windowListing: { verbose: true, filters: ['processName', 'title'], defaultOmits: ['tiny', 'shell', 'untitled-frame'] },
           responseSize: { meta: 'trace/response', field: 'responseBytes' },
           launch: { catalog: ['app-paths', 'packaged'], shell: false, uri: 'allowlist' }, ownedModal: { follow: 'followModal', returnOnClose: true },
@@ -597,104 +768,11 @@ function createComputerController(options = {}) {
         return retainCapture(session, result, signal);
       }, callOptions);
     },
-    act({ sessionId, observationId, action, returnObservation = 'summary' }, callOptions) {
-      return queued(async signal => {
-        if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
-        const session = getSession(sessionId);
-        signal = markedSignal(signal);
-        await lease.assert(sessionId);
-        const observation = session.observation;
-        // These guards run before backend.act. Preserve that proof on the rejected
-        // promise; the public MCP boundary must not infer dispatch from a code name.
-        if (!observation || observation.id !== observationId) throw Object.assign(fail('stale_observation', 'Use the latest observationId. Every action consumes it.'), { details: { outcome: 'not_dispatched' } });
-        if (now() - observation.observedAtMs > observationTtlMs) {
-          session.observation = null;
-          throw Object.assign(fail('stale_observation', 'Observation expired. Observe again before input.'), { details: { outcome: 'not_dispatched' } });
-        }
-        const checked = validateAction(action, observation.result);
-        session.observation = null;
-        await currentWindow(session, signal);
-        signal.throwIfAborted();
-        const actionId = randomUUID();
-        await record(session, { type: 'action_started', actionId, observationId, actionType: checked.type });
-        let nativeCompleted = false, nativeResult;
-        try {
-          signal.throwIfAborted();
-          indicator.assertActive();
-          nativeResult = await backend.act({ window: session.window, observation: observation.snapshot, action: checked, signal });
-          nativeCompleted = true;
-          // The fresh observation always runs server-side so the next action has authority. Only
-          // `full` returns it; it keeps the consumed observation's depth, offscreen, scope and image setting.
-          const snapshot = observation.snapshot;
-          const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
-            includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
-            screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-            screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true });
-          const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
-          let fresh, scopeLost = false;
-          try { fresh = await refresh(scope); }
-          catch (error) {
-            // The action can remove its own scope root (a closed pane or dialog). Refresh the whole
-            // window once instead; the input has already been sent.
-            if (scope.rootElementId === undefined || error.code !== 'element_not_found' || signal.aborted) throw error;
-            const { rootElementId, ...unscoped } = scope;
-            fresh = await refresh(unscoped); scopeLost = true;
-          }
-          // Typed text the control does not show is unknown, but the act still returns the fresh
-          // observation so the control can be read and the next action is authorized without another observe.
-          const missing = checked.type === 'type_text' && nativeResult?.textDelivery?.status === 'missing' ? textShortfall(nativeResult.textDelivery, checked.text.length) : undefined;
-          if (missing) nativeResult = (({ textDelivery, ...rest }) => rest)(nativeResult);
-          await record(session, missing ? { type: 'action_unknown', actionId, errorCode: 'text_not_delivered', observationId: fresh.observationId }
-            : { type: 'action_completed', actionId, observationId: fresh.observationId });
-          await retainCapture(session, fresh, signal);
-          const completed = missing ? { actionId, outcome: 'unknown', error: missing, verification: 'fresh_observation', ...(scopeLost ? { scopeLost: true } : {}),
-            nextStep: 'Read the control before typing again. It may have dropped part of the input or changed it (autocorrect, an input mask, a length limit).' }
-            : { actionId, outcome: 'completed', verification: 'fresh_observation', ...(scopeLost ? { scopeLost: true } : {}) };
-          await reportModal(session, fresh, signal);
-          const modal = fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {};
-          if (returnObservation === 'full') return { ...completed, nativeResult, observation: fresh };
-          if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...modal };
-          return { ...completed, nativeResult, observationId: fresh.observationId, summary: actSummary(observation.result, fresh), ...modal };
-        } catch (error) {
-          session.observation = null;
-          // Input was sent and the refresh failed because the window itself is gone (Save, Close, OK).
-          // This is a distinct, expected outcome rather than an internal error.
-          if (nativeCompleted && !signal.aborted && !safeError(error).inputRecoveryRequired && await targetClosed(session, signal)) {
-            await record(session, { type: 'action_target_closed', actionId }).catch(() => {});
-            // A followed modal closed: the session returns to the window that owned it.
-            const owner = session.owners?.at(-1);
-            if (owner) {
-              session.owners = session.owners.slice(0, -1); session.window = owner;
-              const snapshot = observation.snapshot;
-              const fresh = await observeInternal(session, signal, { depth: snapshot.depth, mode: 'full', includeOffscreen: snapshot.includeOffscreen === true,
-                metrics: snapshot.metrics === true, screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-                screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true });
-              await record(session, { type: 'modal_returned', windowId: owner.id, observationId: fresh.observationId });
-              await retainCapture(session, fresh, signal);
-              await reportModal(session, fresh, signal);
-              const returned = { actionId, outcome: 'target_closed_after_dispatch', verification: 'window_closed', returnedToOwner: true, windowId: owner.id };
-              if (returnObservation === 'full') return { ...returned, nativeResult, observation: fresh };
-              return { ...returned, observationId: fresh.observationId, ...(fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {}),
-                ...(returnObservation === 'summary' ? { nativeResult, summary: { elementCount: fresh.elements.length, focused: compactFocus(fresh.focused),
-                  title: short(fresh.window?.title), targetState: fresh.targetState } } : {}) };
-            }
-            return { actionId, outcome: 'target_closed_after_dispatch', verification: 'window_closed', nativeResult,
-              nextStep: 'The input was sent and the session window then closed. Close this session; list windows to continue in another window.' };
-          }
-          const outcome = !nativeCompleted && error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
-          await record(session, { type: outcome === 'not_dispatched' ? 'action_not_dispatched' : 'action_unknown', actionId, errorCode: error.code ?? 'backend_error' }).catch(() => {});
-          const projected = safeError(error);
-          if (nativeCompleted && projected.outcome === 'not_dispatched') projected.outcome = 'unknown';
-          if (outcome === 'not_dispatched' && !indicator.signal.aborted && !projected.inputRecoveryRequired) {
-            return { actionId, outcome, error: projected, nextStep: 'The requested input was not sent. Observe again and resolve the reported condition before at most one new attempt.' };
-          }
-          return { actionId, outcome, error: projected, nextStep: indicator.signal.aborted
-            ? 'The visible activity marker was lost. Input is stopped. Verify the action outcome and input cleanup, then close the session before reopening; do not replay automatically.'
-            : projected.inputRecoveryRequired
-            ? 'Input is quarantined. Check the owned input process and button state before restarting TRACE; observation alone does not clear this condition.'
-            : 'Observe the window before deciding whether to retry. The input may have occurred.' };
-        }
-      }, callOptions);
+    // One action, or `action` followed by `then`: up to SEQUENCE_LIMIT further actions grounded in the
+    // same observation. Every step runs the whole single-action path (lease, window identity, backend
+    // checks, fresh observation) and the first step that is not proven complete ends the sequence.
+    act({ then, ...request }, callOptions) {
+      return queued(signal => then === undefined ? performAct(request, signal) : performSequence({ ...request, then }, signal), callOptions);
     },
     // Starts a registered App Paths EXE directly (shell: false) and returns its windows, which open_session
     // accepts without a new listing. The launch holds the desktop lease, so no session may be open.
@@ -763,4 +841,4 @@ function createComputerController(options = {}) {
   };
 }
 
-module.exports = { createComputerController, leanElement, leanWindow, defaultRuntimeDirectory, validateAction, validateDepth, validateScreenshot, elementDiff, safeError, textShortfall, listingNoise, listedWindow };
+module.exports = { createComputerController, SEQUENCE_LIMIT, sequenceChange, elementAt, leanElement, leanWindow, defaultRuntimeDirectory, validateAction, validateDepth, validateScreenshot, elementDiff, safeError, textShortfall, listingNoise, listedWindow };
