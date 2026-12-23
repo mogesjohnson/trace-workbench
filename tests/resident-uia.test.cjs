@@ -19,6 +19,7 @@ function fixture({ refuse = {}, ready = true, processName = 'fixture' } = {}) {
     if (verb === 'capture') { await fs.writeFile(args[3], png(100, 100), { flag: 'wx' }); value = { ...pinned, filePath: args[3], width: 100, height: 100 }; }
     else if (verb === 'screenshot') { const file = args[args.indexOf('--output') + 1]; await fs.writeFile(file, png(100, 100)); value = { hwnd: 1234, processId: 456, filePath: file, width: 100, height: 100 }; }
     else if (provider === 'bridge') value = { tree: { ...pinned, ...tree() }, root: { ...pinned, bounds: rect }, focus: { ...pinned, hasFocus: true, element: button }, invoke: { ...pinned, pattern: 'InvokePattern' },
+      finditem: { ...pinned, performed: true, operation: 'finditem', keysReach: null, item: { name: args[6], controlType: 'TreeItem', offscreen: false, selected: false, needsClick: true } },
       keys: { ...pinned, performed: true, operation: 'keys', inputEvents: 2 }, drag: { ...pinned, performed: true, operation: 'drag', inputEvents: 23 }, wheel: { ...pinned, performed: true, operation: 'wheel', inputEvents: 1 },
       hit: { ...pinned, method: 'public-win32-hit', points: Array.from({ length: (args.length - 3) / 2 }, (_, i) => ({ x: Number(args[3 + 2 * i]), y: Number(args[4 + 2 * i]), clear: true })) } }[verb] ?? geometry;
     else value = { status: { hwnd: 1234, processId: 456, processName, coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 }, 'send-keys': { hwnd: 1234 } }[verb];
@@ -244,6 +245,14 @@ test('an item the bridge has just selected and focused is named without a tree r
   for (const later of [{ ...row, selector: 'row8', name: 'row 8' }, { ...row, name: 'other' }, { ...button }]) {
     const moved = await run({ later }); assert.deepEqual([moved.result.details?.outcome, moved.keys], ['not_dispatched', 0], later.name);
   }
+});
+test('a found row that the page would not hear of says that it needs a click, and no key follows it', async () => {
+  const f = withRoot(fixture(), { ...button, type: 'Tree' }), observation = await f.backend.observe({ window, includeScreenshot: false });
+  const result = await f.backend.act({ window, observation, action: { type: 'find_item', elementId: 'go', name: 'leaf 90', select: true } });
+  assert.deepEqual(result.item, { name: 'leaf 90', controlType: 'TreeItem', offscreen: false, selected: false, needsClick: true }); assert.equal(result.keysReach, 'unknown');
+  const missing = withRoot(fixture({ refuse: { finditem: 'item_not_found' } }), { ...button, type: 'Tree' });
+  const seen = await missing.backend.observe({ window, includeScreenshot: false });
+  await assert.rejects(missing.backend.act({ window, observation: seen, action: { type: 'find_item', elementId: 'go', name: 'leaf 900' } }), error => error.code === 'item_not_found' && error.details.outcome === 'not_dispatched');
 });
 test('a key from an item named by its focus alone names the neighbour the same way, but nothing of another kind', async () => {
   const row = n => ({ ...button, selector: 'row' + n, name: 'row ' + n, type: 'ListItem', automationId: undefined, className: 'Row' });

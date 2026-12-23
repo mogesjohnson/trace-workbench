@@ -1267,7 +1267,7 @@ class WinappBackend {
     // A shortfall (status missing) is returned, not thrown: the controller still refreshes the
     // observation, then reports the act as unknown with text_not_delivered.
     return { performed: true, type: action.type, engine: pointerArgs || typedByBridge ? 'public-win32-sendinput' : invokedByBridge ? 'public-uia' : 'winapp', version: pointerArgs || invokedByBridge || typedByBridge ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
-      ...(textDelivery ? { textDelivery } : {}), ...(verb === 'finditem' && result.item ? { item: result.item } : {}),
+      ...(textDelivery ? { textDelivery } : {}), ...(verb === 'finditem' && result.item ? { item: Object.fromEntries(Object.entries(result.item).filter(([, value]) => value !== null)) } : {}),
       ...(verb === 'select' || verb === 'finditem' && action.select ? { keysReach: result.keysReach ?? 'unknown' } : {}) };
   }
   // The focused control's text, or undefined when it cannot be read exactly (no TextPattern, a
