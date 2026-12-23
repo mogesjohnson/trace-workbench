@@ -27,7 +27,7 @@ internal static partial class Program
     private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaProcessId = 30002, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
         UiaPassword = 30019, UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
         ExpandState = 30070, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
-    private const int MaxUiaNodes = 10000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
+    private const int MaxUiaNodes = 60000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
     private static readonly JsonSerializerOptions UiaJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         MaxDepth = 256, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly Lazy<IUIAutomation> automation = new(() => (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9") /* CUIAutomation8 */)!)!);
@@ -182,8 +182,11 @@ internal static partial class Program
     {
         var (hwnd, pid) = UiaTarget(args, args.Length == 5 ? 5 : 4);
         var path = args.Length == 5 && args[3] == "path";
-        var depth = 0;
-        if (!path && (!int.TryParse(args[3], out depth) || depth is < 0 or > 32)) throw new BridgeException("invalid_arguments", "Tree depth must be 0 through 32.");
+        // "8v" leaves out what is off screen: a long web page has thousands of such nodes, too many for one reply.
+        var lean = !path && args[3].EndsWith('v');
+        int depth = 0, leftOut = 0;
+        UiaNode Part(UiaNode node, int levels) => lean ? Lean(Cut(node, levels), ref leftOut) : Cut(node, levels);
+        if (!path && (!int.TryParse(lean ? args[3][..^1] : args[3], out depth) || depth is < 0 or > 32)) throw new BridgeException("invalid_arguments", "Tree depth must be 0 through 32.");
         UiaNode? window = null; string? reloadHint = null;
         var root = Uia(() =>
         {
@@ -195,15 +198,15 @@ internal static partial class Program
             }
             // An id is unique in the whole window or it is no id, so a part is cut out of a whole read.
             var (top, all) = ReadTree(hwnd, 32, args.Length == 4 ? depth : 32);
-            if (args.Length == 4) { if (depth > 1) reloadHint = ReloadHint(all); return Cut(top, depth); }
+            if (args.Length == 4) { if (depth > 1) reloadHint = ReloadHint(all); return Part(top, depth); }
             window = Copy(top, null);
             var matches = all.Where(node => node.Selector == args[4] || (path && node.Slug == args[4])).Take(2).ToList();
-            if (matches.Count == 1) return path ? PathTo(top, matches[0])! : Cut(matches[0], depth);
+            if (matches.Count == 1) return path ? PathTo(top, matches[0])! : Part(matches[0], depth);
             if (matches.Count == 0 && !all.Any(node => node.HasMoreChildren == true)) throw new BridgeException("element_not_found", "The element is not in this window now.");
             throw NotServed("The element id does not name exactly one element of the window.");
         });
         Guard(hwnd, pid);
-        WriteUia(new { hwnd = hwnd.ToString(), pid, window, reloadHint, windows = new[] { new { hwnd = hwnd.ToString(), coordinateSpace = "physical-screen-pixels", elements = new[] { root } } } });
+        WriteUia(new { hwnd = hwnd.ToString(), pid, window, reloadHint, offscreenLeftOut = leftOut, windows = new[] { new { hwnd = hwnd.ToString(), coordinateSpace = "physical-screen-pixels", elements = new[] { root } } } });
     }
     // A Chromium browser keeps the name of its reload button while a page loads; only the description
     // says that it stops the load now. It is no part of the tree read, so it is asked for on its own.
@@ -231,6 +234,22 @@ internal static partial class Program
         var copy = Copy(node, depth > 0 ? node.Children?.Select(child => Cut(child, depth - 1)).ToList() : null);
         if (below && copy.Children is null) copy.HasMoreChildren = true;
         return copy;
+    }
+    // Without the nodes that are off screen and have nothing on screen below them; `leftOut` counts them.
+    // Pages stay, and one node of each: the caller reads from them whether a page is there and which one.
+    private static UiaNode Lean(UiaNode node, ref int leftOut)
+    {
+        if (node.Children is not { Count: > 0 } children) return node;
+        var kept = new List<UiaNode>();
+        foreach (var child in children)
+        {
+            Lean(child, ref leftOut);
+            if (child.IsOffscreen && child.Type != "Document" && child.HasMoreChildren != true && child.Children is not { Count: > 0 }) leftOut++;
+            else kept.Add(child);
+        }
+        if (kept.Count == 0 && node.Type == "Document") { kept.Add(children[0]); leftOut--; }
+        node.Children = kept.Count > 0 ? kept : null;
+        return node;
     }
     // The single line of elements from the window root to one element.
     private static UiaNode? PathTo(UiaNode from, UiaNode target)

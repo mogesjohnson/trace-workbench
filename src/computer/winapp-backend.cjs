@@ -481,13 +481,19 @@ class WinappBackend {
   }
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
-  async assertNoOwnPopup(window, signal, points) {
+  // A row of an open drop-down list lies in such a popup itself: it may be clicked when what is on top at
+  // the point is that very row.
+  async assertNoOwnPopup(window, signal, points, row = null) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
       || result.points.some((item, index) => !object(item) || item.x !== points[index].x || item.y !== points[index].y || typeof item.clear !== 'boolean'
         || (!item.clear && (!object(item.coveredBy) || typeof item.coveredBy.related !== 'boolean'))))
       fail('invalid_native_response', 'Invalid occlusion check response.', { outcome: 'not_dispatched' });
     const covered = result.points.find(item => !item.clear && item.coveredBy.related);
+    if (covered && row?.controlType === 'ListItem' && row.name && points.length === 1) {
+      const top = (await this.served('at', window, signal, [String(covered.x), String(covered.y)]))?.points?.[0];
+      if (top?.x === covered.x && top.y === covered.y && top.type === 'ListItem' && top.name === row.name.slice(0, 120)) return;
+    }
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });
   }
@@ -624,13 +630,15 @@ class WinappBackend {
   // the capture selector and the movement guards stay window-level, and the window root stays the
   // first element unless a subtree is requested.
   async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false, awaitPage = false } = {}) {
-    const scoped = rootElementId !== undefined;
+    // Off-screen nodes are not sent at all unless asked for: a long page has too many for one reply.
+    const scoped = rootElementId !== undefined, seen = includeOffscreen ? '' : 'v';
     const read = async (args, missing) => {
-      const result = part ?? (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
+      const result = part ?? (args.length === 2 ? await this.served('tree', window, signal, [args[1] + seen]) : null)
         ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
       if (typeof result.reloadHint === 'string') entry.reloadHint = result.reloadHint;
+      if (Number.isInteger(result.offscreenLeftOut)) entry.leftOut = result.offscreenLeftOut;
       return entry;
     };
     // winapp 0.7.1 can answer an unresolved selector with the window root, or fail with a generic
@@ -638,7 +646,7 @@ class WinappBackend {
     const scopeLost = () => fail('element_not_found', 'The scope root is not in this window now. Observe without rootElementId.');
     let part = null;
     if (scoped) {
-      try { part = await this.served('tree', window, signal, [String(depth), selector(rootElementId)]); }
+      try { part = await this.served('tree', window, signal, [depth + seen, selector(rootElementId)]); }
       catch (error) { if (signal?.aborted || error.code !== 'element_not_found') throw error; scopeLost(); }
       if (part && !object(part.window)) fail('invalid_native_response', 'Exact target UIA root was not returned.');
     }
@@ -666,8 +674,8 @@ class WinappBackend {
       // answer it shows the page before, or nothing. Wait for the new one once per load, not on every
       // look; what is still loading then is said in the observation.
       if (loadHint(entry)) {
-        const seen = this.pagesSeen.get(key), late = () => pageLoading(entry) && (pageMissing(entry.elements[0]) || pageKey(entry.elements[0]) === seen?.settled);
-        let waited = seen?.waited === true;
+        const before = this.pagesSeen.get(key), late = () => pageLoading(entry) && (pageMissing(entry.elements[0]) || pageKey(entry.elements[0]) === before?.settled);
+        let waited = before?.waited === true;
         if (awaitPage && !waited && late()) {
           for (const until = performance.now() + PAGE_WAIT_MS; late() && performance.now() < until && !signal?.aborted;) {
             await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
@@ -675,12 +683,12 @@ class WinappBackend {
           }
           waited = true;
         }
-        this.pagesSeen.set(key, pageLoading(entry) ? { settled: seen?.settled, waited } : { settled: pageKey(entry.elements[0]), waited: false });
+        this.pagesSeen.set(key, pageLoading(entry) ? { settled: before?.settled, waited } : { settled: pageKey(entry.elements[0]), waited: false });
       }
     }
     const root = (windowEntry ?? entry).elements[0];
     const flat = [], hierarchy = [], active = new WeakSet();
-    let visited = 0, kept = 0, offscreenOmitted = 0, filteredOut = 0, truncated = false;
+    let visited = 0, kept = 0, offscreenOmitted = entry.leftOut ?? 0, filteredOut = 0, truncated = false;
     // The top node of a walk (window root or scope root) is always kept.
     const starts = entry.elements, tops = new Set(scoped ? starts : [starts[0]]);
     const inside = (element, within) => within === 'skip' || within === 'item' ? within
@@ -1203,7 +1211,7 @@ class WinappBackend {
     }
     // R21: activation leaves an open menu or tooltip in place, and winapp presses at screen points
     // without an occlusion check, so a popup of this window over a point would take the input.
-    if (hitPoints.length) await this.assertNoOwnPopup(window, signal, hitPoints);
+    if (hitPoints.length) await this.assertNoOwnPopup(window, signal, hitPoints, action.type === 'click' && action.elementId !== undefined ? fresh.elements.find(element => element.id === action.elementId) : null);
     // Typed text is checked against the focused control's text (D1: SendInput reported success while
     // Notepad dropped the second 16-character chunk). Enter and Tab may submit or move focus, so text
     // holding them is not checked.

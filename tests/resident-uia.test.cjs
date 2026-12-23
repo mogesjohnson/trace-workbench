@@ -349,3 +349,30 @@ test('Firefox: the stop button says a page is loading, and only the page in fron
   assert.ok(late[1] && late[2] > 3, 'a slow answer is waited for, bounded, then reported');
   assert.deepEqual((await look(busy(doc('c')))).slice(1), [true, 1], 'and only once per load');
 });
+
+test('off-screen nodes are not sent unless asked for, and stay counted', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' }, asked = [];
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+  backend.served = async (verb, at, signal, parameters) => { asked.push(parameters[0]); return { offscreenLeftOut: 7000, windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels',
+    elements: [{ selector: 'root', type: 'Window', className: 'X', ...rect, children: [{ selector: 'gone', type: 'Document', isOffscreen: true, ...rect }] }] }] }; };
+  const lean = await backend.inspect(window, undefined, 32);
+  await backend.inspect(window, undefined, 32, { includeOffscreen: true });
+  assert.deepEqual(asked, ['32v', '32']);
+  assert.deepEqual([lean.offscreenOmitted, lean.elements.length], [7001, 1]);
+});
+
+test('a row of an open drop-down list may be clicked inside its own popup, anything else there may not', async () => {
+  const window = { id: '1234', processId: 7, processCreationTime: '1' }, point = [{ x: 5, y: 6 }], row = { controlType: 'ListItem', name: 'Greek' };
+  const run = async (top, target, points = point) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+    backend.bridge = async () => ({ method: 'public-win32-hit', points: points.map(item => ({ ...item, clear: false, coveredBy: { related: true } })) });
+    backend.served = async () => top && { points: [{ ...point[0], ...top }] };
+    return backend.assertNoOwnPopup(window, undefined, points, target).then(() => 'clear', error => error.code);
+  };
+  assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row), 'clear');
+  assert.equal(await run({ type: 'ListItem', name: 'French' }, row), 'target_occluded');
+  assert.equal(await run({ type: 'MenuItem', name: 'Greek' }, row), 'target_occluded');
+  assert.equal(await run({ type: 'ListItem', name: 'Greek' }, null), 'target_occluded', 'a click by position');
+  assert.equal(await run(null, row), 'target_occluded', 'the bridge cannot tell');
+  assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row, [...point, ...point]), 'target_occluded', 'a drag');
+});
