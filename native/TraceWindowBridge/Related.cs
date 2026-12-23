@@ -1,6 +1,5 @@
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
 
 // Related transient windows of one guarded root: menus, tooltips and owned popups that sit above it.
 // Read-only: no input and no window messages. The list is context for the root's observation; it
@@ -132,8 +131,13 @@ internal static partial class Program
     {
         var remaining = deadline - Environment.TickCount64;
         if (remaining <= 0) return (null, null, "uia_budget_exhausted");
-        var read = Task.Run(() => { var element = AutomationElement.FromHandle(hwnd); return (element.Current.ControlType.ProgrammaticName, element.Current.Name); });
-        try { return read.Wait(TimeSpan.FromMilliseconds(remaining)) ? (read.Result.ProgrammaticName, read.Result.Name, null) : (null, null, "uia_timeout"); }
+        var read = Task.Run(() =>
+        {
+            var element = Automation.ElementFromHandleBuildCache(hwnd, UiaCache(ScopeElement, UiaControlType, UiaName)) ?? throw NotServed("The window has no UIA root.");
+            var type = element.CachedControlType - 50000;
+            return (Type: "ControlType." + (type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown"), Name: element.CachedName);
+        });
+        try { return read.Wait(TimeSpan.FromMilliseconds(remaining)) ? (read.Result.Type, read.Result.Name, null) : (null, null, "uia_timeout"); }
         catch (AggregateException) { return (null, null, "uia_unavailable"); }
     }
 

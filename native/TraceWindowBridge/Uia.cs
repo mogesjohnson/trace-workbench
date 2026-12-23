@@ -24,14 +24,14 @@ internal static partial class Program
         ["ProgressBar"] = "prg", ["ScrollBar"] = "scr", ["ToolBar"] = "tlb", ["StatusBar"] = "stb", ["TitleBar"] = "ttl", ["SplitButton"] = "spl", ["Separator"] = "sep",
         ["Document"] = "doc", ["Header"] = "hdr", ["HeaderItem"] = "hdi", ["ToolTip"] = "tip", ["Thumb"] = "thm", ["Table"] = "tbl"
     };
-    private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
-        UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
+    private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaProcessId = 30002, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
+        UiaPassword = 30019, UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
         ExpandState = 30070, ToggleState = 30086, ScopeElement = 1, ScopeDescendants = 4, ScopeSubtree = 7;
     private const int MaxUiaNodes = 10000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
     private static readonly JsonSerializerOptions UiaJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         MaxDepth = 256, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    private static IUIAutomation? automation;
-    private static IUIAutomation Automation => automation ??= (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9") /* CUIAutomation8 */)!)!;
+    private static readonly Lazy<IUIAutomation> automation = new(() => (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9") /* CUIAutomation8 */)!)!);
+    private static IUIAutomation Automation => automation.Value;
 
     private sealed class UiaNode
     {
@@ -137,13 +137,34 @@ internal static partial class Program
             return node;
         }
         var root = Visit(top, 0);
+        kept = (hwnd, all);
         foreach (var node in all) if (node.AutomationId is { } own && counts.GetValueOrDefault(own) == 1) node.Selector = own;
         return (root, all);
+    }
+
+    // The nodes of the last tree read, for a live second look at one of them without another whole read.
+    private static (nint Hwnd, List<UiaNode> All) kept;
+    // The kept element with this id as it is now: the same UIA element (RuntimeId), still inside the exact
+    // window, with every property read again. Anything less is not served, and the caller reads the tree.
+    private static UiaNode Recheck(nint hwnd, uint pid, string id)
+    {
+        var matches = kept.Hwnd == hwnd ? kept.All.Where(node => node.Selector == id).Take(2).ToList() : [];
+        if (matches.Count != 1) throw NotServed("The element id does not name exactly one element of the last tree.");
+        var before = matches[0].Element;
+        IUIAutomationElement? now;
+        try { now = before.BuildUpdatedCache(NodeCache(ScopeElement)); }
+        catch (COMException) { throw NotServed("The element is gone."); }
+        if (now?.GetCachedPropertyValue(UiaRuntimeId) is not int[] current || before.GetCachedPropertyValue(UiaRuntimeId) is not int[] old || !current.SequenceEqual(old)
+            || !FocusBelongs(now, hwnd, pid)) throw NotServed("The element left the window.");
+        var node = ReadNode(now);
+        node.Selector = id;
+        return node;
     }
 
     private static T Uia<T>(Func<T> read)
     {
         try { return read(); }
+        catch (COMException error) when (error.HResult == unchecked((int)0x80040201)) { throw new BridgeException("stale_element", "The element is no longer available. Observe again."); }
         catch (COMException error) { throw NotServed($"UI Automation did not answer (0x{error.HResult:x8})."); }
         catch (InvalidCastException) { throw NotServed("UI Automation returned an unexpected value."); }
     }
@@ -163,13 +184,15 @@ internal static partial class Program
         WriteUia(new { hwnd = hwnd.ToString(), pid, windows = new[] { new { hwnd = hwnd.ToString(), coordinateSpace = "physical-screen-pixels", elements = new[] { root } } } });
     }
 
-    // Root bounds only, for the check that the window did not move during an observation.
+    // Root bounds and class, for the check that the window did not move during an observation, and on
+    // request one element of the last tree as it is now, for the check before an action.
     private static void InspectRoot(string[] args)
     {
-        var (hwnd, pid) = UiaTarget(args, 3);
-        var rect = Uia(() => (Automation.ElementFromHandleBuildCache(hwnd, UiaCache(ScopeElement, UiaBounds)) ?? throw NotServed("The window has no UIA root.")).CachedBoundingRectangle);
+        var (hwnd, pid) = UiaTarget(args, args.Length == 4 ? 4 : 3);
+        var element = args.Length == 4 ? Uia(() => Recheck(hwnd, pid, args[3])) : null;
+        var root = Uia(() => Automation.ElementFromHandleBuildCache(hwnd, UiaCache(ScopeElement, UiaBounds, UiaClassName)) ?? throw NotServed("The window has no UIA root."));
         Guard(hwnd, pid);
-        Write(new { hwnd = hwnd.ToString(), pid, bounds = rect.ToBounds() });
+        WriteUia(new { hwnd = hwnd.ToString(), pid, bounds = root.CachedBoundingRectangle.ToBounds(), className = root.CachedClassName ?? "", element });
     }
 
     // The focused element, when its first native window lies in the exact target window and process.
@@ -223,6 +246,20 @@ internal static partial class Program
         var (hwnd, pid) = UiaTarget(args, 6);
         var (pattern, call) = Uia<(string, Action)>(() =>
         {
+            UiaNode? match = null;
+            try { match = Recheck(hwnd, pid, args[3]); } catch (BridgeException) { }
+            if (match is not null && (match.Type != args[4] || (match.Name ?? "") != args[5])) match = null;
+            match ??= FindExact();
+            if (!match.IsEnabled) throw new BridgeException("stale_element", "Element changed since observation. Observe again.");
+            object? Pattern(int id) => match.Element.GetCurrentPattern(id);
+            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
+            if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
+            if (Pattern(10010) is IUIAutomationSelectionItemPattern choice) return ("SelectionItemPattern", choice.Select);
+            if (Pattern(10005) is IUIAutomationExpandCollapsePattern expand) return ("ExpandCollapsePattern", expand.Expand);
+            throw NotServed("The element offers no direct invoke pattern.");
+        });
+        UiaNode FindExact()
+        {
             var type = Array.IndexOf(ControlTypes, args[4]);
             var top = Automation.ElementFromHandleBuildCache(hwnd, UiaCache(ScopeElement, UiaBounds)) ?? throw NotServed("The window has no UIA root.");
             IUIAutomationCondition Equal(int property, object value) => Automation.CreatePropertyCondition(property, value);
@@ -238,19 +275,73 @@ internal static partial class Program
             // An AutomationId is an id only while no other element in the window carries it.
             if (match.Selector != args[3] && top.FindAllBuildCache(ScopeDescendants, Equal(UiaAutomationId, args[3]), UiaCache(ScopeElement, UiaAutomationId))?.Length != 1)
                 throw NotServed("The element id does not name exactly one element.");
-            if (!match.IsEnabled) throw new BridgeException("stale_element", "Element changed since observation. Observe again.");
-            object? Pattern(int id) => match.Element.GetCurrentPattern(id);
-            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
-            if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
-            if (Pattern(10010) is IUIAutomationSelectionItemPattern choice) return ("SelectionItemPattern", choice.Select);
-            if (Pattern(10005) is IUIAutomationExpandCollapsePattern expand) return ("ExpandCollapsePattern", expand.Expand);
-            throw NotServed("The element offers no direct invoke pattern.");
-        });
+            return match;
+        }
         GuardEnabled(hwnd, pid);
         try { call(); }
         catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for {pattern}; the effect is unknown."); }
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern, requestedAction = "auto",
             performedAction = pattern switch { "InvokePattern" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
+    }
+
+    // The bounded text and selection of the one element that still has the observed AutomationId, control
+    // type, class and exact bounds. Its identity is read again after the text, so a control that moved or
+    // was replaced meanwhile is refused. A password field, or one that does not say, is never read.
+    private static (object Document, object Selection) ReadText(nint hwnd, uint pid, string automationId, string controlType, string className, double[] bounds)
+    {
+        var type = Array.IndexOf(ControlTypes, controlType);
+        if (type < 0) throw NotServed("Unknown control type.");
+        var top = Automation.ElementFromHandleBuildCache(hwnd, UiaCache(ScopeElement, UiaProcessId)) ?? throw NotServed("The window has no UIA root.");
+        if (top.GetCachedPropertyValue(UiaProcessId) is not int owner || owner != pid) throw new BridgeException("window_identity_changed", "UIA root belongs to another process.");
+        var cache = UiaCache(ScopeElement, UiaRuntimeId, UiaProcessId, UiaBounds, UiaControlType, UiaAutomationId, UiaClassName, UiaPassword);
+        bool Same(IUIAutomationElement element)
+        {
+            var rect = element.CachedBoundingRectangle;
+            return element.CachedAutomationId == automationId && element.CachedControlType == 50000 + type && (element.CachedClassName ?? "") == className
+                && rect.Left == bounds[0] && rect.Top == bounds[1] && rect.Right - rect.Left == bounds[2] && rect.Bottom - rect.Top == bounds[3]
+                && element.GetCachedPropertyValue(UiaProcessId) is int process && (process == pid || FocusBelongs(element, hwnd, pid));
+        }
+        // The element of the last tree is looked at again first; only without exactly one is the window searched.
+        IUIAutomationElement? found = null;
+        var earlier = kept.Hwnd == hwnd ? kept.All.Where(node => node.AutomationId == automationId && node.Type == controlType).ToList() : [];
+        if (earlier.Count == 1)
+        {
+            try { if (earlier[0].Element.BuildUpdatedCache(cache) is { } now && Same(now) && FocusBelongs(now, hwnd, pid)) found = now; }
+            catch (COMException) { }
+        }
+        var condition = Automation.CreateAndCondition(Automation.CreatePropertyCondition(UiaAutomationId, automationId), Automation.CreatePropertyCondition(UiaControlType, 50000 + type));
+        var candidates = found is not null ? null : top.FindAllBuildCache(ScopeSubtree, condition, cache);
+        for (var i = 0; i < (candidates?.Length ?? 0); i++)
+        {
+            var candidate = candidates!.GetElement(i);
+            if (!Same(candidate)) continue;
+            if (found is not null) throw new BridgeException("ambiguous_element", "Observed document identity is not unique.");
+            found = candidate;
+        }
+        if (found is null) throw new BridgeException("stale_element", "Document identity was not found in the current window.");
+        var runtime = found.GetCachedPropertyValue(UiaRuntimeId) as int[] ?? throw NotServed("The document has no runtime id.");
+        static object Unavailable(string reason) => new { available = false, reason };
+        object document, selection;
+        if (found.GetCachedPropertyValueEx(UiaPassword, 1) is not false) document = selection = Unavailable("password_or_unknown");
+        else if (found.GetCurrentPattern(10014) is not IUIAutomationTextPattern text) document = selection = Unavailable("text_pattern_unavailable");
+        else
+        {
+            var content = BoundedText(text.DocumentRange.GetText, 4096);
+            document = new { available = true, text = content.text, truncated = content.truncated };
+            if (text.SupportedTextSelection == 0) selection = Unavailable("selection_unavailable");
+            else
+            {
+                var ranges = text.GetSelection();
+                var length = ranges?.Length ?? 0;
+                selection = new { available = true, ranges = Enumerable.Range(0, Math.Min(length, 4)).Select(index => {
+                    var bounded = BoundedText(ranges!.GetElement(index).GetText, 1024); return new { text = bounded.text, truncated = bounded.truncated };
+                }).ToArray(), truncated = length > 4 };
+            }
+        }
+        var again = found.BuildUpdatedCache(cache);
+        if (again is null || !Same(again) || again.GetCachedPropertyValue(UiaRuntimeId) is not int[] current || !current.SequenceEqual(runtime))
+            throw new BridgeException("stale_element", "Document changed while reading.");
+        return (document, selection);
     }
 
     private static void UiaSelfTest()
@@ -293,9 +384,10 @@ internal static partial class Program
     {
         void SetFocus(); void GetRuntimeId(); void FindFirst(); void FindAll(); void FindFirstBuildCache();
         IUIAutomationElementArray? FindAllBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest request);
-        void BuildUpdatedCache(); void GetCurrentPropertyValue(); void GetCurrentPropertyValueEx();
+        IUIAutomationElement? BuildUpdatedCache(IUIAutomationCacheRequest request); void GetCurrentPropertyValue(); void GetCurrentPropertyValueEx();
         [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValue(int property);
-        void GetCachedPropertyValueEx(); void GetCurrentPatternAs(); void GetCachedPatternAs();
+        [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValueEx(int property, int ignoreDefault);
+        void GetCurrentPatternAs(); void GetCachedPatternAs();
         [return: MarshalAs(UnmanagedType.IUnknown)] object? GetCurrentPattern(int pattern);
         void GetCachedPattern(); void GetCachedParent();
         IUIAutomationElementArray? GetCachedChildren();
@@ -327,4 +419,21 @@ internal static partial class Program
     private interface IUIAutomationSelectionItemPattern { void Select(); }
     [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationExpandCollapsePattern { void Expand(); }
+    [ComImport, Guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationTextPattern
+    {
+        void RangeFromPoint(); void RangeFromChild();
+        IUIAutomationTextRangeArray? GetSelection();
+        void GetVisibleRanges();
+        IUIAutomationTextRange DocumentRange { get; }
+        int SupportedTextSelection { get; }
+    }
+    [ComImport, Guid("ce4ae76a-e717-4c98-81ea-47371d028eb6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationTextRangeArray { int Length { get; } IUIAutomationTextRange GetElement(int index); }
+    [ComImport, Guid("a543cc6a-f4ae-494b-8239-c814481187a8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationTextRange
+    {
+        void Clone(); void Compare(); void CompareEndpoints(); void ExpandToEnclosingUnit(); void FindAttribute(); void FindText(); void GetAttributeValue(); void GetBoundingRectangles(); void GetEnclosingElement();
+        [return: MarshalAs(UnmanagedType.BStr)] string GetText(int maxLength);
+    }
 }

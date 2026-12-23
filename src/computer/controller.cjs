@@ -524,6 +524,7 @@ function createComputerController(options = {}) {
         const windows = targetWindows(await backend.listWindows({ signal }));
         // Every listed target stays selectable, including ones a filter or the default view hides.
         discovered = new Map(windows.map(window => [window.id, window]));
+        backend.supervisor?.warm?.();
         const wanted = windows.filter(listing.matches);
         if (listing.verbose) return { windows: wanted };
         // An explicit process filter is a deliberate choice, so the noise filter does not apply.
@@ -542,7 +543,9 @@ function createComputerController(options = {}) {
         const { className, foreground, ...selected } = listed;
         if (selected.identity?.available === false) throw fail('window_identity_unavailable', 'The selected window identity could not be inspected. Choose an available target.');
         const open = backend.openWindow ?? backend.currentWindow;
-        const current = open ? await open.call(backend, selected, { signal })
+        // With a native owner the check runs in the bridge that owner starts anyway, right after the lease.
+        const owned = open && lease === backend.supervisor;
+        let current = owned ? selected : open ? await open.call(backend, selected, { signal })
           : targetWindows(await backend.listWindows({ signal })).find(window => window.id === windowId);
         if (!identityMatches(selected, current)) throw fail('window_changed', 'The discovered window changed. Refresh the window list.');
         const id = randomUUID();
@@ -555,6 +558,10 @@ function createComputerController(options = {}) {
           const activityIndicator = await indicator.start({ signal });
           signal.throwIfAborted();
           indicator.assertActive();
+          if (owned) {
+            current = await open.call(backend, selected, { signal });
+            if (!identityMatches(selected, current)) throw fail('window_changed', 'The discovered window changed. Refresh the window list.');
+          }
           const session = { id, window: current, directory, observation: null,
             ...(captureKeepLast ? { captureRetention: createCaptureRetention(directory, captureKeepLast) } : {}) };
           await record(session, { type: 'session_open', windowId, pid: current.pid });

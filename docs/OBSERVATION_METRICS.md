@@ -150,3 +150,20 @@ The WinForms fixture (tests/fixtures/computer-app), 3 rounds, all 21 effects rea
 | drag | 1311 | 1133 | 836 |
 
 Known cost: once a document read has run (the text check around typing), each later tree read of this window takes about 150 ms instead of 47. Without typing, clicks there take about 150 ms. The tree after the change equals the engine's in Calculator (54 nodes) and Windows Terminal (23), depth 8 and 32.
+
+## One control instead of the whole tree (2026-12-22, night)
+
+Same PC and benches, median ms. Before each action the bridge now reads the one observed control again instead of the whole tree; document text is read through the COM client; the process checks no longer list all processes; a window already in front is not activated again; the drag rests are shorter; the steps of opening a session overlap. Calculator 7 rounds, fixture 5 rounds with all 35 effects read from its receipt.
+
+| Action | Calculator before | now | Fixture before | now |
+|---|---|---|---|---|
+| click on an element | 77 | 29 | 355 | 67 |
+| click at a point | 76 | 29 | 353 | 64 |
+| invoke | 90 | 38 | | |
+| press_key | 81 | 32 | 353 | 65 |
+| type_text (3 / 23 characters) | 102 | 41 | 702 | 139 |
+| wheel over an element | | | 358 | 108 |
+| drag | | | 836 | 262 |
+| observe with picture | 48 | 33 | | |
+
+Opening a session took 480 and now 183 (9 rounds; the first in a new process 249), the first observation after it 193 and now 74. Not checked on this build: several monitors, the physical stop keys, a stop during a drag, drags between other applications.

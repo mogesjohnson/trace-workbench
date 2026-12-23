@@ -36,6 +36,20 @@ function interactiveNode(element, within) {
   return ['on', 'off', 'indeterminate'].includes(element.toggleState) || ['expanded', 'collapsed'].includes(element.expandState)
     || (element.isInvokable === true && !STRUCTURAL_TYPES.has(element.type));
 }
+function elementItem(element) {
+  const item = { id: selector(element.selector), name: element.name || '', controlType: element.type || 'Unknown', enabled: element.isEnabled === true, offscreen: element.isOffscreen === true };
+  if (typeof element.automationId === 'string' && element.automationId) item.automationId = element.automationId;
+  if (typeof element.className === 'string' && element.className) item.className = element.className;
+  const secondaryActions = [];
+  if (element.expandState === 'collapsed') secondaryActions.push('expand');
+  if (element.expandState === 'expanded') secondaryActions.push('collapse');
+  if (['on', 'off', 'indeterminate'].includes(element.toggleState)) secondaryActions.push('toggle');
+  if (['on', 'off', 'indeterminate'].includes(element.toggleState)) item.toggleState = element.toggleState;
+  if (['expanded', 'collapsed'].includes(element.expandState)) item.expandState = element.expandState;
+  item.secondaryActions = item.enabled ? secondaryActions : [];
+  if ([element.x, element.y, element.width, element.height].every(Number.isFinite) && element.width > 0 && element.height > 0) item.bounds = bounds(element);
+  return item;
+}
 function duplicateGroup(element, keptParent) {
   return element.type === 'Group' && keptParent?.type === 'Group' && typeof element.name === 'string' && element.name !== ''
     && element.name === keptParent.name && ['expanded', 'collapsed'].includes(element.expandState) && element.expandState === keptParent.expandState;
@@ -273,18 +287,21 @@ async function readPngHeader(filePath, open = fs.open) {
 }
 
 async function verifyFiles(binaryPath = DEFAULT_BINARY) {
-  for (const [name, expected] of Object.entries(pin.files)) {
-    let data;
-    try { data = await fs.readFile(path.join(path.dirname(binaryPath), name)); }
+  await Promise.all(Object.entries(pin.files).map(async ([name, expected]) => {
+    let digest;
+    try { digest = await fileDigest(path.join(path.dirname(binaryPath), name)); }
     catch { fail('engine_unavailable', 'Pinned Windows engine is missing. Run npm run computer:setup -- --apply.'); }
-    if (crypto.createHash('sha256').update(data).digest('hex') !== expected) fail('engine_integrity', `Pinned engine file failed integrity verification: ${name}.`);
-  }
+    if (digest !== expected) fail('engine_integrity', `Pinned engine file failed integrity verification: ${name}.`);
+  }));
+  return pin.files;
+}
+// SHA-256 on Node's worker threads, so several files are hashed side by side.
+async function fileDigest(file) {
+  return Buffer.from(await crypto.webcrypto.subtle.digest('SHA-256', await fs.readFile(file))).toString('hex');
 }
 
 async function bridgeSourceHashes() {
-  const result = {};
-  for (const file of BRIDGE_SOURCES) result[file] = crypto.createHash('sha256').update(await fs.readFile(path.join(ROOT, file))).digest('hex');
-  return result;
+  return Object.fromEntries(await Promise.all(BRIDGE_SOURCES.map(async file => [file, await fileDigest(path.join(ROOT, file))])));
 }
 
 async function verifyBridgeFiles(bridgePath = DEFAULT_BRIDGE) {
@@ -292,10 +309,10 @@ async function verifyBridgeFiles(bridgePath = DEFAULT_BRIDGE) {
     const manifest = JSON.parse(await fs.readFile(path.join(path.dirname(path.dirname(bridgePath)), 'manifest.json'), 'utf8'));
     const sources = await bridgeSourceHashes();
     if (manifest.version !== 1 || JSON.stringify(sources) !== JSON.stringify(manifest.sources)) fail('bridge_stale', 'Window bridge source changed; rebuild with computer setup.');
-    for (const name of ['TraceWindowBridge.exe', 'TraceWindowBridge.dll', 'TraceWindowBridge.runtimeconfig.json', 'TraceWindowBridge.deps.json']) {
-      const digest = crypto.createHash('sha256').update(await fs.readFile(path.join(path.dirname(bridgePath), name))).digest('hex');
-      if (digest !== manifest.files?.[name]) fail('bridge_integrity', 'Window bridge build output differs from its setup manifest.');
-    }
+    await Promise.all(['TraceWindowBridge.exe', 'TraceWindowBridge.dll', 'TraceWindowBridge.runtimeconfig.json', 'TraceWindowBridge.deps.json'].map(async name => {
+      if (await fileDigest(path.join(path.dirname(bridgePath), name)) !== manifest.files?.[name]) fail('bridge_integrity', 'Window bridge build output differs from its setup manifest.');
+    }));
+    return manifest.files;
   } catch (error) {
     if (error instanceof BackendError) throw error;
     fail('bridge_unavailable', 'Window bridge is not built. Computer setup requires the .NET 10 SDK; running it requires .NET 10.');
@@ -581,18 +598,7 @@ class WinappBackend {
         hierarchy.push({ nodeId, parentNodeId, name: String(element.name || '').slice(0, 512), controlType: element.type || 'Unknown',
           ...(more ? { hasMoreChildren: true } : {}) });
       } else {
-        const item = { id: selector(element.selector), name: element.name || '', controlType: element.type || 'Unknown', enabled: element.isEnabled === true, offscreen: element.isOffscreen === true };
-        if (typeof element.automationId === 'string' && element.automationId) item.automationId = element.automationId;
-        if (typeof element.className === 'string' && element.className) item.className = element.className;
-        const secondaryActions = [];
-        if (element.expandState === 'collapsed') secondaryActions.push('expand');
-        if (element.expandState === 'expanded') secondaryActions.push('collapse');
-        if (['on', 'off', 'indeterminate'].includes(element.toggleState)) secondaryActions.push('toggle');
-        if (['on', 'off', 'indeterminate'].includes(element.toggleState)) item.toggleState = element.toggleState;
-        if (['expanded', 'collapsed'].includes(element.expandState)) item.expandState = element.expandState;
-        item.secondaryActions = item.enabled ? secondaryActions : [];
-        if ([element.x, element.y, element.width, element.height].every(Number.isFinite) && element.width > 0 && element.height > 0) item.bounds = bounds(element);
-        flat.push({ ...item, treeNodeId: nodeId, parentNodeId, ...(more ? { hasMoreChildren: true } : {}) });
+        flat.push({ ...elementItem(element), treeNodeId: nodeId, parentNodeId, ...(more ? { hasMoreChildren: true } : {}) });
       }
       for (const child of element.children || []) visit(child, nodeId, nestingDepth + 1, interactiveOnly ? inside(element, within) : undefined, element);
       active.delete(element);
@@ -601,6 +607,27 @@ class WinappBackend {
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
       ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
+  }
+  // What an action needs of the window now, without a whole tree: the root's bounds and class, and the one
+  // control the action names (for keys, the control seen with the focus), which the bridge reads again as
+  // the same UIA element. Null whenever that cannot be told exactly; the caller then reads the tree.
+  async targeted(window, signal, observation, action) {
+    const keys = action.type === 'type_text' || action.type === 'press_key';
+    const elementId = keys ? observation.focused?.hasFocus ? observation.focused.elementId : undefined : action.elementId;
+    const points = action.type === 'activate' || action.type === 'drag' || (action.type === 'click' && !elementId) || (action.type === 'scroll' && action.placement === 'point');
+    if (!elementId && !points) return null;
+    if (keys && action.expectedFocusElementId !== undefined && action.expectedFocusElementId !== elementId) return null;
+    const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
+    if (elementId && old?.length !== 1) return null;
+    const read = await this.served('root', window, signal, elementId ? [elementId] : []);
+    if (!read || typeof read.className !== 'string' || (keys && ['#32770', 'OperationStatusWindow'].includes(read.className))) return null;
+    const elements = [];
+    if (elementId) {
+      const now = object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
+      if (!now || now.name !== old[0].name || now.controlType !== old[0].controlType || (now.offscreen && !old[0].offscreen)) return null;
+      elements.push(now);
+    }
+    return { bounds: bounds(read.bounds), rootClassName: read.className, elements, targeted: true };
   }
   // The common file dialog (#32770) keeps its own copy of the File name; a UIA ValuePattern write
   // changes the edit text but not that copy, so Save uses the previous name (seen live 2026-11-02).
@@ -737,7 +764,7 @@ class WinappBackend {
       if (!Array.isArray(value.ranges) || value.ranges.length > 4 || typeof value.truncated !== 'boolean') invalid();
       return { available: true, ranges: value.ranges.map(range => text(range, 1024)), truncated: value.truncated };
     };
-    if (result.method !== 'managed-uia-textpattern') invalid();
+    if (result.method !== 'public-uia-textpattern') invalid();
     return { elementId, provenance: result.method, document: read(result.document, false), selection: read(result.selection, true) };
   }
   // TextPattern readback by engine selector, for documents without an AutomationId. get-value falls
@@ -876,7 +903,7 @@ class WinappBackend {
     if ((pointerClick || pointWheel) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
     // The controller has just run the guard; the bounds receipt after this read re-proves identity.
     // Reinspect at the server-retained depth and scope so deeply or narrowly observed controls remain targetable.
-    const fresh = await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true,
+    const fresh = await this.targeted(window, signal, observation, action) ?? await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true,
       ...(observation.rootElementId !== undefined ? { rootElementId: observation.rootElementId } : {}), interactiveOnly: observation.interactiveOnly === true });
     const geometry = await this.bridge('bounds', window, signal);
     await this.identity(window, signal, geometry);
@@ -984,10 +1011,11 @@ class WinappBackend {
     // HWND/PID during its native foreground/input operation; the discovery check alone is not relied on.
     await this.identity(window, signal);
     if (verb !== 'set-value') {
-      // Preparatory activation changes the foreground but is not the requested input.
+      // Preparatory activation changes the foreground but is not the requested input. A window the bridge
+      // has just seen in front needs none: its input verbs check the foreground again before sending.
       const step = { step: 'activation', status: 'started' };
       progress.preparation.push(step);
-      const activated = await this.bridge('activate', window, signal);
+      const activated = resident && geometry.foreground === true && (pointerArgs || keyArgs) ? geometry : await this.bridge('activate', window, signal);
       step.status = activated.foreground ? 'foreground' : 'not_foreground';
       if (activated.enabled === false) fail('window_blocked', 'The selected window became disabled before input.', { outcome: 'not_dispatched' });
     }
@@ -1010,7 +1038,12 @@ class WinappBackend {
       // focus is verified again after the read.
       const expected = observation.focused?.hasFocus ? observation.focused.elementId : undefined;
       if (checkText && expected) textBefore = await this.typedText(window, signal, fresh.elements, expected);
-      const focused = await this.focused(window, signal, fresh.elements, fresh);
+      let focused = await this.focused(window, signal, fresh.elements, fresh.targeted ? undefined : fresh);
+      if (fresh.targeted && focused.hasFocus && !focused.elementId) {
+        // The focus is elsewhere than observed: name it from the whole tree, as before.
+        const whole = await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true, interactiveOnly: observation.interactiveOnly === true });
+        focused = await this.focused(window, signal, whole.elements, whole);
+      }
       if (!focused.hasFocus) fail('focus_not_acquired', 'Keyboard focus could not be verified inside the exact selected window.');
       if (observation.focused?.hasFocus && observation.focused.elementId !== focused.elementId) fail('focus_changed', 'Focused control changed since observation. Observe again.');
       if (!focused.elementId) fail('focus_not_acquired', 'Keyboard focus could not be bound to an observed control inside the exact selected window.');
@@ -1072,13 +1105,14 @@ class WinappBackend {
   // Polling stops at once when the text cannot be read: it will not become readable.
   async textDelivery(window, signal, elements, elementId, before, text, { timeoutMs = 1500, intervalMs = 100 } = {}) {
     const started = Date.now();
-    let after;
+    let after, pause = 10;
     for (;;) {
       after = await this.typedText(window, signal, elements, elementId);
       if (typeof after !== 'string') return { status: 'not_checked', reason: 'text_unreadable' };
       if (after !== before && deliveredPrefix(before, after, text) === text.length) return { status: 'verified' };
       if (Date.now() - started >= timeoutMs) break;
-      await new Promise(resolve => setTimeout(resolve, intervalMs));
+      await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, pause)));
+      pause *= 2;
       signal?.throwIfAborted();
     }
     // Unchanged text that already holds the typed text cannot tell delivery over an identical

@@ -7,7 +7,7 @@ const { createComputerController } = require('../src/computer/controller.cjs');
 const { createComputerServer } = require('../src/computer/server.cjs');
 const rect = {x:0,y:0,width:1,height:1}, window = {id:'123',pid:456,processName:'fixture'};
 const element = {id:'doc',automationId:'document',className:'TextBox',controlType:'Edit',bounds:rect};
-const empty = () => ({method:'managed-uia-textpattern',document:{available:true,text:'',truncated:false},
+const empty = () => ({method:'public-uia-textpattern',document:{available:true,text:'',truncated:false},
   selection:{available:true,ranges:[],truncated:false}});
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jVdAAAAAASUVORK5CYII=','base64');
 

@@ -158,8 +158,30 @@ internal sealed class SupervisorSession : IDisposable
             if (!Path.GetFileName(provider.Path).Equals(expected, StringComparison.OrdinalIgnoreCase))
                 throw new TraceError("provider_invalid", "Only the pinned engine and source-owned helpers may be configured.");
             providers[name] = provider;
-            provider.Pin();
         }
+        // The two helpers are pinned before anything starts. The engine file is large and nothing here runs
+        // it, so it is hashed while the marker starts; readiness waits for it.
+        providers["bridge"].Pin(); providers["indicator"].Pin();
+        var enginePin = Task.Run(providers["winapp"].Pin);
+        _ = enginePin.ContinueWith(task => task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        try { AcquireDesktop(root); }
+        catch { try { await enginePin; } catch { } throw; }
+        try
+        {
+            StartIndicator();
+            var warm = WarmResident();
+            await IndicatorReady();
+            await warm;
+            await enginePin;
+            if (stopCode is not null) throw new TraceError("session_stopped", "The session stopped before readiness.");
+            configured = true;
+            Reply(id, new { ready = true, version = 1, pid = Environment.ProcessId, monitors, physicalStop = "installed", lease = "native-owned" });
+        }
+        catch { try { await enginePin; } catch { } Stop("startup_failed"); await Close(); throw; }
+    }
+
+    private void AcquireDesktop(JsonElement root)
+    {
         allowControlled = root.TryGetProperty("allowControlled", out var controlled) && controlled.ValueKind == JsonValueKind.True;
         recoveryFault = RecoveryFaultSpec.Parse(root, allowControlled);
         if (allowControlled)
@@ -173,17 +195,9 @@ internal sealed class SupervisorSession : IDisposable
         InputState.EnsureObservable();
         escape = new EscapeHook(value => { if (value.Down && !value.Injected) Stop("physical_escape", value.Timestamp); }) { ConsumePhysical = true };
         escape.Start();
-        try
-        {
-            await StartIndicator();
-            if (stopCode is not null) throw new TraceError("session_stopped", "The session stopped before readiness.");
-            configured = true;
-            Reply(id, new { ready = true, version = 1, pid = Environment.ProcessId, monitors, physicalStop = "installed", lease = "native-owned" });
-        }
-        catch { Stop("startup_failed"); await Close(); throw; }
     }
 
-    private async Task StartIndicator()
+    private void StartIndicator()
     {
         providers["indicator"].Verify();
         var start = new ProcessStartInfo(providers["indicator"].Path) { UseShellExecute = false,
@@ -191,6 +205,11 @@ internal sealed class SupervisorSession : IDisposable
         start.ArgumentList.Add("--parent-pid"); start.ArgumentList.Add(Environment.ProcessId.ToString());
         indicator = Process.Start(start) ?? throw new TraceError("indicator_spawn_failed", "The activity marker could not start.");
         _ = indicator.StandardError.ReadToEndAsync();
+    }
+
+    private async Task IndicatorReady()
+    {
+        if (indicator is null) throw new TraceError("indicator_spawn_failed", "The activity marker could not start.");
         var line = await indicator.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
         if (line is null || line.Length > 8192) throw new TraceError("indicator_protocol", "The activity marker returned invalid readiness.");
         using var document = JsonDocument.Parse(line);
@@ -243,6 +262,25 @@ internal sealed class SupervisorSession : IDisposable
     // stopped or late ends the resident with its job, and the next one starts a new one.
     private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "click", "wheel", "drag", "keys"];
     private OperationProcess? resident;
+
+    // Starts the window bridge while the activity marker starts, so the first read does not wait for it.
+    // It only waits for a request. Created after the marker's start has returned, not beside it: both
+    // would inherit the other's pipe ends. A failure here is left to the first operation, which starts it again and reports.
+    private async Task WarmResident()
+    {
+        try
+        {
+            resident = OperationProcess.Create(providers["bridge"], ["serve"], resident: true);
+            resident.Resume();
+            // One read-only identity request, so the first real one finds the whole path loaded.
+            var window = Native.GetForegroundWindow();
+            Native.GetWindowThreadProcessId(window, out var pid);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            limit.CancelAfter(2000);
+            using var reply = JsonDocument.Parse(await resident.Exchange(JsonSerializer.Serialize(new[] { "identity", window.ToString(), pid.ToString() }), limit.Token));
+        }
+        catch { EndResident(true); }
+    }
 
     private bool EndResident(bool kill)
     {

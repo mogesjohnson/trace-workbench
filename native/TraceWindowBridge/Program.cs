@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Globalization;
 using System.IO;
-using System.Windows.Automation;
 
 // Public Win32/DWM and managed UIA calls. This bridge reads exact geometry and activates one pinned
 // HWND/PID. Pointer operations require explicit coordinates, foreground and unobscured target.
@@ -22,6 +21,18 @@ internal static partial class Program
         SetProcessDpiAwarenessContext(new nint(-4));
         using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
         using var reply = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+        // The first tree and picture would otherwise pay for loading UI Automation and the PNG encoder.
+        // Read-only and without a target; whatever fails here is reported by the request that needs it.
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                JsonSerializer.Deserialize<string[]>("[\"\"]"); JsonSerializer.Serialize(new { pid = 1u, title = "", owner = (string?)null, session = 1 });
+                ProcessFacts((uint)Environment.ProcessId); JsonSerializer.Serialize(new UiaNode(), UiaJson);
+                UiaCache(ScopeSubtree, UiaRuntimeId); WarmCapture();
+            }
+            catch { }
+        });
         while (input.ReadLine() is { } line)
         {
             using var stdout = new StringWriter(CultureInfo.InvariantCulture);
@@ -106,9 +117,7 @@ internal static partial class Program
             var hwnd = new nint(raw);
             SetProcessDpiAwarenessContext(new nint(-4)); // PER_MONITOR_AWARE_V2; physical pixel geometry.
             Guard(hwnd, pid);
-            using var process = Process.GetProcessById((int)pid);
-            var creationTime = process.StartTime.ToFileTimeUtc().ToString();
-            var sessionId = process.SessionId;
+            var (creationTime, sessionId) = ProcessFacts(pid);
             var owner = GetWindow(hwnd, 4 /* GW_OWNER */);
             if (args[0] == "identity")
             {
@@ -159,12 +168,26 @@ internal static partial class Program
         return new string(text, 0, Math.Clamp(GetWindowText(hwnd, text, text.Length), 0, text.Length - 1));
     }
 
+    // Creation time and session of one process. Process.SessionId reads the list of every process on
+    // the PC for the same number, about 3 ms on each identity and bounds check.
+    private static (string Created, int Session) ProcessFacts(uint pid)
+    {
+        var handle = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        if (handle == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (!GetProcessTimes(handle, out var created, out _, out _, out _) || !ProcessIdToSessionId(pid, out var session))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return (created.ToString(CultureInfo.InvariantCulture), (int)session);
+        }
+        finally { CloseHandle(handle); }
+    }
+
     private static object ReadIdentity(nint hwnd, uint pid)
     {
         Guard(hwnd, pid);
         using var process = Process.GetProcessById((int)pid);
-        var created = process.StartTime.ToFileTimeUtc().ToString();
-        var session = process.SessionId;
+        var (created, session) = ProcessFacts(pid);
         var owner = GetWindow(hwnd, 4 /* GW_OWNER */);
         string? executable = null; try { executable = process.MainModule?.FileName; } catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException) { }
         Guard(hwnd, pid);
@@ -264,7 +287,8 @@ internal static partial class Program
             throw new BridgeException("input_rejected", "Windows accepted only part or none of the pointer sequence.");
         Write(new { hwnd = raw.ToString(), pid, performed = true, operation = args[0], inputEvents = inputs.Length, method = "public-win32-sendinput" });
     }
-    // The pinned engine's gesture: press, 20 moves 10 ms apart, release, with 50 ms at each end.
+    // The pinned engine's gesture, press, 20 moves and release, with shorter rests: 25 ms before and after
+    // the press, 5 ms between moves, 40 ms over the end. Windows' timer runs at 15.6 ms unless asked for 1.
     private static void Drag(nint hwnd, uint pid, int x, int y, int toX, int toY)
     {
         void Mouse(uint flags, int px = 0, int py = 0)
@@ -275,19 +299,20 @@ internal static partial class Program
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
         int Scale(int value, int origin, int size) => Math.Clamp((int)Math.Round((value - origin) * 65535.0 / Math.Max(size - 1, 1)), 0, 65535);
         void Move(int px, int py) => Mouse(0xC001 /* MOVE | VIRTUALDESK | ABSOLUTE */, Scale(px, left, width), Scale(py, top, height));
-        Move(x, y); Thread.Sleep(50);
+        TimeBeginPeriod(1);
+        Move(x, y); Thread.Sleep(25);
         Mouse(0x0002);
         try
         {
-            Thread.Sleep(50);
+            Thread.Sleep(25);
             for (var i = 1; i <= 20; i++)
             {
                 Move(x + (int)Math.Round((toX - x) * (i / 20.0)), y + (int)Math.Round((toY - y) * (i / 20.0)));
-                Thread.Sleep(10);
+                Thread.Sleep(5);
             }
-            Thread.Sleep(50);
+            Thread.Sleep(40);
         }
-        finally { Mouse(0x0004); }
+        finally { Mouse(0x0004); TimeEndPeriod(1); }
         Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 23, method = "public-win32-sendinput" });
     }
 
@@ -425,56 +450,9 @@ internal static partial class Program
         if (numbers.Any(value => !double.IsFinite(value)) || numbers[2] <= 0 || numbers[3] <= 0)
             throw new BridgeException("invalid_arguments", "Invalid document bounds.");
         var hwnd = new nint(raw); Guard(hwnd, pid); SetProcessDpiAwarenessContext(new nint(-4));
-        var root = AutomationElement.FromHandle(hwnd);
-        if (root.Current.ProcessId != pid) throw new BridgeException("window_identity_changed", "UIA root belongs to another process.");
-        bool Matches(AutomationElement element)
-        {
-            var current = element.Current; var rect = current.BoundingRectangle;
-            return current.ProcessId == pid && current.AutomationId == args[3] && current.ControlType.ProgrammaticName == "ControlType." + args[4]
-                && current.ClassName == args[5] && rect.X == numbers[0] && rect.Y == numbers[1] && rect.Width == numbers[2] && rect.Height == numbers[3];
-        }
-        var pending = new Stack<(AutomationElement element, int depth)>(); pending.Push((root, 0));
-        AutomationElement? found = null; var count = 0; var walker = TreeWalker.ControlViewWalker;
-        while (pending.Count > 0)
-        {
-            var item = pending.Pop();
-            if (++count > 10000 || item.depth > 32) throw new BridgeException("native_output_limit", "Document identity search exceeded its bounded tree.");
-            if (Matches(item.element))
-            {
-                if (found is not null) throw new BridgeException("ambiguous_element", "Observed document identity is not unique.");
-                found = item.element;
-            }
-            for (var child = walker.GetFirstChild(item.element); child is not null; child = walker.GetNextSibling(child))
-            {
-                if (pending.Count + count >= 10000) throw new BridgeException("native_output_limit", "Document identity search exceeded its node budget.");
-                pending.Push((child, item.depth + 1));
-            }
-        }
-        if (found is null) throw new BridgeException("stale_element", "Document identity was not found in the current window.");
-        var runtime = found.GetRuntimeId();
-        object unavailable(string reason) => new { available = false, reason };
-        object document, selection;
-        if (found.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty, true) is not false)
-            document = selection = unavailable("password_or_unknown");
-        else if (!found.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
-            document = selection = unavailable("text_pattern_unavailable");
-        else
-        {
-            var text = (TextPattern)pattern;
-            var content = BoundedText(text.DocumentRange.GetText, 4096);
-            document = new { available = true, text = content.text, truncated = content.truncated };
-            if (text.SupportedTextSelection == SupportedTextSelection.None) selection = unavailable("selection_unavailable");
-            else
-            {
-                var ranges = text.GetSelection();
-                selection = new { available = true, ranges = ranges.Take(4).Select(range => {
-                    var bounded = BoundedText(range.GetText, 1024); return new { text = bounded.text, truncated = bounded.truncated };
-                }).ToArray(), truncated = ranges.Length > 4 };
-            }
-        }
+        var (document, selection) = Uia(() => ReadText(hwnd, pid, args[3], args[4], args[5], numbers));
         Guard(hwnd, pid);
-        if (!Matches(found) || !found.GetRuntimeId().SequenceEqual(runtime)) throw new BridgeException("stale_element", "Document changed while reading.");
-        Write(new { hwnd = raw.ToString(), pid, method = "managed-uia-textpattern", document, selection });
+        Write(new { hwnd = raw.ToString(), pid, method = "public-uia-textpattern", document, selection });
     }
 
     private static void Write(object value) => Console.WriteLine(JsonSerializer.Serialize(value));
@@ -509,6 +487,10 @@ internal static partial class Program
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsIconic(nint hwnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindow(nint hwnd, int command);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")] private static extern uint TimeBeginPeriod(uint milliseconds);
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")] private static extern uint TimeEndPeriod(uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetProcessTimes(nint process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ProcessIdToSessionId(uint pid, out uint session);
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AttachThreadInput(uint from, uint to, [MarshalAs(UnmanagedType.Bool)] bool attach);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PeekMessage(out Message message, nint hwnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetProcessDpiAwarenessContext(nint context);

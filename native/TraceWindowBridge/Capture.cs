@@ -26,6 +26,11 @@ internal static partial class Program
             if (!rejected) throw new BridgeException("selftest_failed", "Invalid crop accepted.");
         }
     }
+    private static void WarmCapture()
+    {
+        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(new CroppedBitmap(BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgra32, null, new byte[64], 16), new Int32Rect(1, 1, 2, 2))));
+        using var encoded = new MemoryStream(); encoder.Save(encoded);
+    }
     private static void CaptureWindow(string[] args)
     {
         if (args.Length != 4 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
