@@ -17,7 +17,7 @@ async function setup(t, { after = () => ({}), fail = () => null, on, seen = () =
   const sent = [], pictures = [];
   const backend = {
     doctor: async () => ({ ready: true }), listWindows: async () => [{ ...window }],
-    observe: async ({ screenshotPath, known }) => { const told = seen({ known, inputs: sent.length });
+    observe: async ({ screenshotPath, known, awaitFocus }) => { const told = seen({ known, awaitFocus, inputs: sent.length });
       if (screenshotPath) { pictures.push(sent.length); await fs.copyFile(PNG_FILE, screenshotPath); }
       return { window: { ...window }, bounds: { x: 0, y: 0, width: 200, height: 100 }, depth: 8, elements: [button('a', 0), button('b', 30), button('c', 60)],
         focused: { available: true, hasFocus: true, elementId: 'a' }, targetState: { enabled: true, minimized: false, foreground: true }, relatedWindows: { available: true, windows: [] },
@@ -193,4 +193,14 @@ test('the control list is only carried over to a step that is a key or text, and
   assert.deepEqual([stopped.outcome, stopped.error.code, s.sent.length], ['partial', 'sequence_modal_opened', 1]);
   assert.deepEqual(reads, [[1, true], [1, false]]);
   assert.ok(stopped.observationId); assert.ok(stopped.summary);
+});
+test('only a plain click on a text field followed by typing asks the look to wait for the focus', async t => {
+  const waits = [], elements = [button('a', 0), button('b', 30, { controlType: 'Edit' }), button('c', 60)], seen = ({ awaitFocus }) => { waits.push(awaitFocus); return { elements }; };
+  const run = async (first, next) => { const c = await setup(t, { seen }); waits.length = 0; const done = await c.act(first, [next]); assert.equal(done.outcome, 'completed'); return waits[0]; };
+  const type = { type: 'type_text', text: '12' };
+  assert.equal(await run(click('b'), type), 'b');
+  assert.equal(await run({ type: 'click', x: 35, y: 15 }, type), 'b');
+  assert.equal(await run(click('a'), type), undefined);
+  assert.equal(await run({ ...click('b'), button: 'right' }, type), undefined);
+  assert.equal(await run(click('b'), click('c')), undefined);
 });

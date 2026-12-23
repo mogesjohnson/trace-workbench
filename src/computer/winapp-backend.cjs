@@ -108,14 +108,18 @@ function selector(value) {
   return value;
 }
 function sameBounds(a, b) { return object(a) && object(b) && ['x', 'y', 'width', 'height'].every(key => a[key] === b[key]); }
+// The picture is always the whole DWM frame, so that frame is the origin of every position too. The UIA
+// root need not match it: invisible resize borders make it larger, and Firefox reports one two pixels
+// smaller on each side, which used to fail every look with a picture. It must still lie on the frame.
 function captureBounds(frame, root) {
-  const x = Math.max(frame.x, root.x), y = Math.max(frame.y, root.y);
-  return bounds({ x, y, width: Math.min(frame.x + frame.width, root.x + root.width) - x, height: Math.min(frame.y + frame.height, root.y + root.height) - y });
+  if (Math.min(frame.x + frame.width, root.x + root.width) <= Math.max(frame.x, root.x) || Math.min(frame.y + frame.height, root.y + root.height) <= Math.max(frame.y, root.y)) fail('coordinate_space', 'The control tree lies outside the window frame.');
+  return bounds(frame);
 }
 // R21: menus, tooltips and owned popups above the session window. The native list is checked
 // field by field; anything malformed makes the whole list unavailable rather than partly trusted.
 const RELATED_LIMIT = 16;
 const HOVER_REST_MS = 1200, HOVER_POLL_MS = 50;
+const FOCUS_WAIT_MS = 300, FOCUS_POLL_MS = 15;
 const RELATED_RELATIONS = new Set(['owned', 'thread-menu', 'same-thread-popup']);
 const RELATED_KINDS = new Set(['menu', 'tooltip', 'window', 'other']);
 function normalizeRelated(native, imagePrefix) {
@@ -867,7 +871,7 @@ class WinappBackend {
       restoredFromMinimized: restored, captureMethod: capture.method, screenshot: { path: screenshotPath, mimeType: 'image/png', ...size },
       ...(relatedWindows ? { relatedWindows } : {}) };
   }
-  async observe({ window, screenshotPath, signal, depth = 8, includeScreenshot = true, documentElementId, visualOnly = false, includeOffscreen = false, rootElementId, interactiveOnly = false, related = false, relatedImagePrefix, known }) {
+  async observe({ window, screenshotPath, signal, depth = 8, includeScreenshot = true, documentElementId, visualOnly = false, includeOffscreen = false, rootElementId, interactiveOnly = false, related = false, relatedImagePrefix, known, awaitFocus }) {
     if (typeof related !== 'boolean' || (relatedImagePrefix !== undefined && !related)) fail('invalid_observation', 'related must be a boolean, and related images need related.');
     if (typeof includeOffscreen !== 'boolean' || typeof interactiveOnly !== 'boolean') fail('invalid_observation', 'includeOffscreen and interactiveOnly must be booleans.');
     if (rootElementId !== undefined && (visualOnly || selector(rootElementId) !== rootElementId)) fail('invalid_observation', 'rootElementId needs an accessibility tree.');
@@ -896,8 +900,8 @@ class WinappBackend {
     geometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     const captured = captureBounds(bounds(geometry.frameBounds), state.bounds);
     await measure('identity', () => this.identity(window, signal, geometry));
-    // DWM exposes the exact WGC source origin. Selecting the root crops to its intersection with that
-    // frame. A PrintWindow fallback with different bounds is rejected by the exact dimension check.
+    // DWM exposes the exact source origin of the picture. One with other bounds is rejected by the exact
+    // dimension check below.
     let size;
     if (includeScreenshot) {
       const shoot = () => measure('capture', async () => {
@@ -929,7 +933,16 @@ class WinappBackend {
     const afterGeometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     if (!sameBounds(state.bounds, after.bounds) || !sameBounds(bounds(geometry.frameBounds), bounds(afterGeometry.frameBounds)) || !sameBounds(bounds(geometry.windowBounds), bounds(afterGeometry.windowBounds))) fail('window_moved', 'Window moved during observation; request a fresh observation.');
     let focused;
-    try { focused = await measure('focus', () => this.focused(window, signal, state.elements, reused ? undefined : state)); }
+    const readFocus = () => measure('focus', () => this.focused(window, signal, state.elements, reused ? undefined : state));
+    try {
+      focused = await readFocus();
+      // The field that was just clicked may get the focus late. Only the look waits: the typing step
+      // still checks the focus itself, and when it never arrives the look says where it is instead.
+      for (const end = performance.now() + FOCUS_WAIT_MS; awaitFocus !== undefined && focused.elementId !== awaitFocus && performance.now() < end;) {
+        await new Promise(resolve => setTimeout(resolve, FOCUS_POLL_MS)); signal?.throwIfAborted();
+        focused = await readFocus();
+      }
+    }
     catch (error) { if (signal?.aborted) throw error; focused = { available: false, code: error.code || 'focus_query_failed' }; }
     if (reused && !focused.elementId) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
     if (window.processCreationTime !== undefined && afterGeometry.processCreationTime !== window.processCreationTime) fail('window_identity_changed', 'The selected process was replaced.');

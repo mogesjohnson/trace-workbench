@@ -208,6 +208,13 @@ function sequencePoints(action, observation) {
   const box = action.type === 'click' || action.type === 'hover' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
   return box ? [[Math.round(box.x + box.width / 2) - observation.bounds.x, Math.round(box.y + box.height / 2) - observation.bounds.y]] : [];
 }
+// The text field a plain click was aimed at, when the next step types: its focus can arrive a moment
+// after the click (Firefox, first click into a page), and a look in between names the old control.
+function clickedField(action, observation) {
+  if (action.type !== 'click' || (action.button ?? 'left') !== 'left') return undefined;
+  const item = action.elementId === undefined ? elementAt(observation, action.x, action.y) : observation.elements?.find(element => element.id === action.elementId);
+  return item && item.enabled !== false && ['Edit', 'ComboBox'].includes(item.controlType) ? item.id : undefined;
+}
 // Smallest onscreen element that contains a window-local point.
 function elementAt(observation, x, y) {
   const left = observation.bounds.x + x, top = observation.bounds.y + y;
@@ -435,7 +442,7 @@ function createComputerController(options = {}) {
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -567,21 +574,21 @@ function createComputerController(options = {}) {
     // No typed text, values, screenshots, or full window inventory in the journal.
     await fs.appendFile(path.join(session.directory, 'events.jsonl'), `${JSON.stringify({ at: new Date(now()).toISOString(), sessionId: session.id, ...event })}\n`);
   }
-  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false, known } = {}) {
+  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false, known, awaitFocus } = {}) {
     // A valid selective read revokes input authority even if readiness/capture fails.
     if (mode !== 'full') session.observation = null;
     const metrics = createObservationMetrics({ clock: options.metricsClock,
       sample: observedBefore ? 'later-controller-attempt' : 'first-controller-attempt' });
     observedBefore = true;
     return metrics.run(async () => {
-      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages, known));
+      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages, known, awaitFocus));
       // Stage timings are diagnostics, so they are returned only on request.
       if (reportMetrics) result.metrics = metrics.snapshot();
       if (session.observation?.id === result.observationId) session.observation.snapshot.metrics = reportMetrics;
       return result;
     });
   }
-  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false, known) {
+  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false, known, awaitFocus) {
     signal = markedSignal(signal);
     await lease.assert(session.id);
     await measure('identity', () => currentWindow(session, signal, mode === 'screenshot'));
@@ -597,7 +604,7 @@ function createComputerController(options = {}) {
       ...(mode === 'screenshot' ? { visualOnly: true } : {}),
       ...(includeOffscreen ? { includeOffscreen: true } : {}),
       ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
-      ...(known === undefined ? {} : { known }),
+      ...(known === undefined ? {} : { known }), ...(awaitFocus === undefined ? {} : { awaitFocus }),
       ...(related ? { related: true } : {}), ...(relatedPrefix ? { relatedImagePrefix: relatedPrefix } : {}),
       ...(documentElementId === undefined ? {} : { documentElementId }) }));
     if (relatedPrefix && snapshot.relatedWindows?.available === true) relatedImageList = await readRelatedImages(snapshot.relatedWindows.windows, relatedPrefix);
