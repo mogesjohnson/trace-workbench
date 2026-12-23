@@ -38,7 +38,7 @@ const actionSchema = z.union([
     toX: coordinate, toY: coordinate,
   }),
   z.strictObject({ type: z.literal("invoke"), elementId }),
-  z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS) }),
+  z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS).describe('expand|collapse|toggle as listed in secondaryActions; focus for any enabled Edit, Document or ComboBox, without the pointer.') }),
   z.strictObject({ type: z.literal("set_value"), elementId, value: z.string().max(LIMITS.text).regex(/^[^\0]*$/).describe('0–8192 UTF-16 code units without NUL; empty clears the value.') }),
 ]);
 

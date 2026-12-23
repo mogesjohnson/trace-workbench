@@ -8,7 +8,7 @@ function png(width, height) {
   const data = Buffer.alloc(33); Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(data); data.writeUInt32BE(width, 16); data.writeUInt32BE(height, 20); return data;
 }
 // Answers like the native supervisor: `refuse` maps a bridge verb to the error code it reports.
-function fixture({ refuse = {}, ready = true } = {}) {
+function fixture({ refuse = {}, ready = true, processName = 'fixture' } = {}) {
   const calls = [], tree = () => ({ windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', ...rect, children: [{ ...button }] }] }] });
   const geometry = { hwnd: '1234', pid: 456, frameBounds: rect, windowBounds: rect, minimized: false, enabled: true, foreground: true };
   const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); }, supervisor: { ready, async run(provider, args, options) {
@@ -21,7 +21,7 @@ function fixture({ refuse = {}, ready = true } = {}) {
     else if (provider === 'bridge') value = { tree: { ...pinned, ...tree() }, root: { ...pinned, bounds: rect }, focus: { ...pinned, hasFocus: true, element: button }, invoke: { ...pinned, pattern: 'InvokePattern' },
       keys: { ...pinned, performed: true, operation: 'keys', inputEvents: 2 }, drag: { ...pinned, performed: true, operation: 'drag', inputEvents: 23 }, wheel: { ...pinned, performed: true, operation: 'wheel', inputEvents: 1 },
       hit: { ...pinned, method: 'public-win32-hit', points: Array.from({ length: (args.length - 3) / 2 }, (_, i) => ({ x: Number(args[3 + 2 * i]), y: Number(args[4 + 2 * i]), clear: true })) } }[verb] ?? geometry;
-    else value = { status: { hwnd: 1234, processId: 456, processName: 'fixture', coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 }, 'send-keys': { hwnd: 1234 } }[verb];
+    else value = { status: { hwnd: 1234, processId: 456, processName, coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 }, 'send-keys': { hwnd: 1234 } }[verb];
     return { stdout: JSON.stringify(value), stderr: '', exitCode: 0 };
   } } });
   const seen = provider => [...new Set(calls.filter(call => call.provider === provider).map(call => call.verb))];
@@ -100,9 +100,9 @@ const withRoot = (f, element, extra = {}) => { const run = f.backend.supervisor.
   f.backend.supervisor.run = async (provider, args, options) => { const result = await run(provider, args, options);
     return provider === 'bridge' && args[0] === 'root' && args.length === 4 ? { stdout: JSON.stringify({ hwnd: '1234', pid: 456, bounds: rect, className: 'App', element, ...extra }), stderr: '', exitCode: 0 } : result; };
   return f; };
-const treesDuring = async (f, action, change = observation => observation) => {
-  const observation = change(await f.backend.observe({ window, includeScreenshot: false })), before = f.calls.filter(call => call.verb === 'tree').length;
-  const result = await f.backend.act({ window, observation, action }).catch(error => error);
+const treesDuring = async (f, action, change = observation => observation, target = window) => {
+  const observation = change(await f.backend.observe({ window: target, includeScreenshot: false })), before = f.calls.filter(call => call.verb === 'tree').length;
+  const result = await f.backend.act({ window: target, observation, action }).catch(error => error);
   return { result, trees: f.calls.filter(call => call.verb === 'tree').length - before };
 };
 test('an unchanged control is checked without reading the whole tree again', async () => {
@@ -122,9 +122,11 @@ test('a control that lost its place in the tree is refused before input', async 
   const { result } = await treesDuring(f, { type: 'click', elementId: 'go' }, observation => { gone = true; return observation; });
   assert.equal(result.code, 'stale_element'); assert.equal(f.seen('bridge').includes('click'), false);
 });
-test('keys in a Windows confirmation class are judged on the whole tree', async () => {
-  for (const className of ['#32770', 'OperationStatusWindow']) {
-    assert.equal((await treesDuring(withRoot(fixture(), { ...button }, { className }), { type: 'press_key', key: 'escape' })).trees, 1, className);
+test('keys are judged on the whole tree wherever a Windows confirmation box is possible, and only there', async () => {
+  // Explorer's own boxes and OperationStatusWindow; any other program's dialog (Save As) cannot be one.
+  for (const [className, processName, trees] of [['#32770', 'explorer', 1], ['#32770', 'Explorer.EXE', 1], ['OperationStatusWindow', 'explorer', 1], ['OperationStatusWindow', 'fixture', 1], ['#32770', 'fixture', 0]]) {
+    const target = { ...window, processName };
+    assert.equal((await treesDuring(withRoot(fixture({ processName }), { ...button }, { className }), { type: 'press_key', key: 'escape' }, undefined, target)).trees, trees, `${className} ${processName}`);
   }
 });
 test('focus that moved away from the observed control is refused before a key is sent', async () => {
@@ -174,4 +176,49 @@ test('a control that vanishes during a read is read again, input never is', asyn
   const f = fixture({ refuse: { keys: 'stale_element' } }), observation = await f.backend.observe({ window, includeScreenshot: false });
   await assert.rejects(f.backend.act({ window, observation, action: { type: 'press_key', key: 'a' } }));
   assert.equal(f.calls.filter(call => call.verb === 'keys').length, 1);
+});
+test('escape goes to a window without focus only while a menu of it that the caller has seen is still open', async () => {
+  const menu = { hwnd: '777', pid: 456, relation: 'owned', kind: 'menu', className: 'Microsoft.UI.Content.PopupWindowSiteBridge', title: 'PopupHost', zOrder: 0, bounds: rect, boundsSource: 'dwm-frame', topmost: false, uia: { available: false, code: 'x' }, image: null };
+  const related = windows => ({ hwnd: '1234', pid: 456, method: 'public-win32-related', menuMode: { available: true, active: false }, truncated: false, windows,
+    coverage: { ownerChain: true, threadMenu: true, sameThreadPopups: true, otherThreadsAndProcesses: false } });
+  const run = async ({ seen = [menu], now = seen, key = 'escape', refuse, focus = { hasFocus: false }, readFails = false }) => {
+    const f = fixture({ refuse }), inner = f.backend.supervisor.run; let list = seen;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options), json = value => ({ stdout: JSON.stringify(value), stderr: '', exitCode: 0 });
+      if (provider === 'bridge' && args[0] === 'related') return list ? json(related(list)) : { stdout: '', stderr: JSON.stringify({ error: { code: 'related_failed', message: 'x' } }), exitCode: 1 };
+      return provider === 'bridge' && args[0] === 'focus' ? json({ hwnd: '1234', pid: 456, ...focus }) : reply; };
+    const observation = await f.backend.observe({ window, includeScreenshot: false, related: true }); f.calls.length = 0; list = readFails ? null : now;
+    const result = await f.backend.act({ window, observation, action: { type: 'press_key', key } }).catch(error => error);
+    return { result, keys: f.calls.filter(call => call.provider === 'bridge' && call.verb === 'keys').length, engine: f.seen('winapp').includes('send-keys') };
+  };
+  for (const key of ['escape', 'Esc']) { const ok = await run({ key }); assert.equal(ok.result.performed, true, String(ok.result.message)); assert.deepEqual([ok.keys, ok.engine], [1, false]); }
+  const cases = { 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
+    'not owned': { seen: [{ ...menu, relation: 'same-thread-popup' }] }, 'a tooltip': { seen: [{ ...menu, kind: 'tooltip' }] }, 'other key': { key: 'enter' }, 'chord': { key: 'ctrl+a' }, 'unreadable': { readFails: true } };
+  for (const [name, options] of Object.entries(cases)) {
+    const { result, keys, engine } = await run(options);
+    assert.deepEqual([result.code, result.details?.outcome, keys, engine], ['focus_not_acquired', 'not_dispatched', 0, false], name);
+  }
+  // The window lost the front: the bridge refuses, and the engine (which would activate it) is not asked.
+  const behind = await run({ refuse: { keys: 'input_not_served' } });
+  assert.deepEqual([behind.result.code, behind.result.details?.outcome, behind.engine], ['foreground_not_target', 'not_dispatched', false]);
+});
+test('a known control list replaces the tree read only while the root and the focused control fit it', async () => {
+  const look = async ({ root = {}, focus = { hasFocus: true, element: button }, known = state => state, processName, target = window } = {}) => {
+    const f = withRoot(fixture({ processName }), { ...button }, { className: 'Main' }), first = await f.backend.observe({ window: target, includeScreenshot: false, related: true });
+    const inner = f.backend.supervisor.run; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      if (provider === 'bridge' && args[0] === 'focus') return { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, ...focus }) };
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), className: 'Main', ...root }) } : reply; };
+    const state = await f.backend.observe({ window: target, includeScreenshot: false, related: true, known: known({ ...first, rootClassName: 'Main' }) }).catch(error => error);
+    return { state, trees: sent(f, 'tree').length };
+  };
+  const reused = await look();
+  assert.deepEqual([reused.trees, reused.state.elementsReused, reused.state.focused.elementId], [0, true, 'go'], String(reused.state.message));
+  for (const [name, options] of Object.entries({ 'no focus': { focus: { hasFocus: false } }, 'focus on an unknown control': { focus: { hasFocus: true, element: { ...button, selector: 'new', automationId: 'new' } } },
+    'renamed control': { focus: { hasFocus: true, element: { ...button, name: 'Stop' } } }, 'another root class': { root: { className: 'Other' } },
+    'a scoped list': { known: state => ({ ...state, rootElementId: 'go' }) }, 'no list bounds': { known: ({ uiaBounds, ...state }) => state } })) {
+    const { state, trees } = await look(options);
+    assert.ok(trees >= 1, name); assert.equal(state.elementsReused, undefined, name);
+  }
+  const box = await look({ processName: 'explorer', target: { ...window, processName: 'explorer' }, root: { className: '#32770' }, known: state => ({ ...state, rootClassName: '#32770' }) });
+  assert.ok(box.trees >= 1); assert.equal(box.state.elementsReused, undefined);
 });

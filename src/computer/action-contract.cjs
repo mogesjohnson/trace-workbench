@@ -14,7 +14,11 @@ const KEY_ALIASES = Object.freeze({ INSERT: 'insert', SEMICOLON: 'vk=0xba', EQUA
   NUMPAD_ADD: 'vk=0x6b', NUMPAD_SUBTRACT: 'vk=0x6d', NUMPAD_MULTIPLY: 'vk=0x6a', NUMPAD_DECIMAL: 'vk=0x6e',
   ...Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`NUMPAD${n}`, `vk=0x${(0x60 + n).toString(16)}`])) });
 const KEY_PATTERN = keyPattern([...KEY_NAMES, ...Object.keys(KEY_ALIASES)], '1[0-6]');
-const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle']);
+const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle', 'focus']);
+// Text fields take `focus`; it is not listed per element, to keep observations small.
+const FOCUS_TYPES = new Set(['Edit', 'Document', 'ComboBox']);
+const offersAction = (element, name) => name === 'focus' ? element.enabled !== false && FOCUS_TYPES.has(element.controlType)
+  : Array.isArray(element.secondaryActions) && element.secondaryActions.includes(name);
 const FIELDS = {
   activate: [], click: ['x', 'y', 'elementId', 'button', 'count'], type_text: ['text', 'expectedFocusElementId'], press_key: ['key'],
   scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY'],
@@ -94,7 +98,7 @@ function validateAction(action, observation) {
   if (action.elementId !== undefined && !(observation.elements ?? []).some(item => item.id === action.elementId && item.enabled !== false)) reject('unknown_element', 'Choose an enabled element from the latest observation.');
   if (action.type === 'accessibility_action') {
     const matches = (observation.elements ?? []).filter(item => item.id === action.elementId);
-    if (matches.length !== 1 || !Array.isArray(matches[0].secondaryActions) || !matches[0].secondaryActions.includes(action.action)) reject('unsupported_action', 'This exact control did not offer that action in the observation.');
+    if (matches.length !== 1 || !offersAction(matches[0], action.action)) reject('unsupported_action', 'This exact control did not offer that action in the observation.');
   }
   return checked;
 }
@@ -132,7 +136,7 @@ function actionSupport(observationTtlMs = 60000) {
       drag: { targets: ['fromPoint', 'toPoint'], button: 'left' },
       invoke: { target: 'enabled-elementId' },
       accessibility_action: { target: 'unique-observed-enabled-elementId', actions: [...ACCESSIBILITY_ACTIONS],
-        requiresObservedAction: true, requiresSupervisor: true, fallback: false },
+        requiresObservedAction: true, focusControlTypes: [...FOCUS_TYPES], requiresSupervisor: true, fallback: false },
       set_value: { target: 'enabled-elementId', minLength: 0, maxLength: LIMITS.text, nul: false },
     },
     observation: { defaultDepth: 8, minDepth: 1, maxDepth: 32, ttlMs: observationTtlMs,
@@ -174,4 +178,4 @@ function effectiveSupport(support) {
 }
 const compatibleSupport = support => effectiveSupport(support) !== null;
 
-module.exports = { LIMITS, KEY_PATTERN, ACCESSIBILITY_ACTIONS, normalizeKey, parseAction, validateAction, actionSupport, coordinateContract, compactSupport, supportDigest, effectiveSupport, compatibleSupport };
+module.exports = { LIMITS, KEY_PATTERN, ACCESSIBILITY_ACTIONS, offersAction, normalizeKey, parseAction, validateAction, actionSupport, coordinateContract, compactSupport, supportDigest, effectiveSupport, compatibleSupport };

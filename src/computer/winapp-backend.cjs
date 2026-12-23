@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { DEFAULT_INDICATOR, verifyIndicatorFiles } = require('./activity-indicator.cjs');
-const { parseAction, normalizeKey } = require('./action-contract.cjs');
+const { parseAction, normalizeKey, offersAction } = require('./action-contract.cjs');
 const { measure, count, providerRequest } = require('./observation-metrics.cjs');
 const pin = require('./winapp-pin.json');
 const ROOT = path.resolve(__dirname, '../..');
@@ -76,9 +76,12 @@ function fail(code, message, details) { throw new BackendError(code, message, de
 // focus on the button that says yes, so typed text or Enter confirms them unread. Answer one with a click or
 // invoke on the button itself. File Explorer's other dialogs have a field or tabs, or a single button.
 const CONFIRMATION_KEYS = new Set(['escape', 'esc', 'tab', 'shift+tab']);
+// Only these windows can be such a box; what they contain decides, so keys there need the whole tree.
+const mayConfirm = (window, className) => className === 'OperationStatusWindow'
+  || (className === '#32770' && String(window.processName).toLowerCase().replace(/\.exe$/, '') === 'explorer');
 function confirmationBox(window, { rootClassName: className, rootElementId, elements = [] }) {
   if (className === 'OperationStatusWindow') return true;
-  if (className !== '#32770' || String(window.processName).toLowerCase().replace(/\.exe$/, '') !== 'explorer') return false;
+  if (!mayConfirm(window, className)) return false;
   // A scoped read sees only part of the box, so there the missing field or tab decides alone.
   return (rootElementId !== undefined || elements.filter(element => element.controlType === 'Button' && element.className === 'Button').length >= 2)
     && !elements.some(element => ['Edit', 'ComboBox', 'Tab'].includes(element.controlType));
@@ -388,7 +391,7 @@ class WinappBackend {
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'value' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'setfocus' || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
       ? this.supervisor.run('bridge', args, { signal, timeoutMs: verb === 'keys' ? 15000 : 10000, mutating })
@@ -420,6 +423,14 @@ class WinappBackend {
     if (imagePrefix !== undefined && (typeof imagePrefix !== 'string' || !path.isAbsolute(imagePrefix) || path.extname(imagePrefix).toLowerCase() === '.png')) fail('invalid_observation', 'Related image prefix must be an absolute path without an extension.');
     try { return normalizeRelated(await this.bridge('related', window, signal, imagePrefix === undefined ? [] : [imagePrefix]), imagePrefix); }
     catch (error) { if (signal?.aborted) throw error; return { available: false, code: error?.code || 'related_unavailable' }; }
+  }
+  // Whether this action is Escape for a menu of this window that the observation listed and that is
+  // still open: same popup window, same process, owned by the target. A failed read says no.
+  async closesSeenMenu(window, signal, observation, action) {
+    if (action.type !== 'press_key' || !['escape', 'esc'].includes(normalizeKey(action.key).toLowerCase())) return false;
+    const menus = state => state?.available === true ? state.windows.filter(item => item.kind === 'menu' && item.relation === 'owned' && item.pid === window.pid) : [];
+    const seen = new Set(menus(observation.relatedWindows).map(item => item.windowId));
+    return seen.size > 0 && menus(await this.relatedWindows(window, signal)).some(item => seen.has(item.windowId));
   }
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
@@ -643,7 +654,7 @@ class WinappBackend {
     const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
     if (elementId && old?.length !== 1) return null;
     const read = await this.served('root', window, signal, elementId ? [elementId] : []);
-    if (!read || typeof read.className !== 'string' || (keys && ['#32770', 'OperationStatusWindow'].includes(read.className))) return null;
+    if (!read || typeof read.className !== 'string' || (keys && mayConfirm(window, read.className))) return null;
     const elements = [];
     if (elementId) {
       const now = object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
@@ -840,7 +851,7 @@ class WinappBackend {
       restoredFromMinimized: restored, captureMethod: capture.method, screenshot: { path: screenshotPath, mimeType: 'image/png', ...size },
       ...(relatedWindows ? { relatedWindows } : {}) };
   }
-  async observe({ window, screenshotPath, signal, depth = 8, includeScreenshot = true, documentElementId, visualOnly = false, includeOffscreen = false, rootElementId, interactiveOnly = false, related = false, relatedImagePrefix }) {
+  async observe({ window, screenshotPath, signal, depth = 8, includeScreenshot = true, documentElementId, visualOnly = false, includeOffscreen = false, rootElementId, interactiveOnly = false, related = false, relatedImagePrefix, known }) {
     if (typeof related !== 'boolean' || (relatedImagePrefix !== undefined && !related)) fail('invalid_observation', 'related must be a boolean, and related images need related.');
     if (typeof includeOffscreen !== 'boolean' || typeof interactiveOnly !== 'boolean') fail('invalid_observation', 'includeOffscreen and interactiveOnly must be booleans.');
     if (rootElementId !== undefined && (visualOnly || selector(rootElementId) !== rootElementId)) fail('invalid_observation', 'rootElementId needs an accessibility tree.');
@@ -861,7 +872,11 @@ class WinappBackend {
       await measure('restore', () => this.bridge('activate', window, signal));
       geometry = await measure('settle', () => this.settledBounds(window, signal));
     }
-    const state = await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly }));
+    // Between two steps of one call, when the next one is a key or text, the control list is only needed
+    // to name the focused control. The list the caller already has serves for that; everything else here
+    // is read fresh. Whatever does not fit that list exactly gets the whole read below.
+    const reused = known && !restored && rootElementId === undefined ? await measure('uia', () => this.knownState(window, signal, known)) : null;
+    const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly }));
     geometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     const captured = captureBounds(bounds(geometry.frameBounds), state.bounds);
     await measure('identity', () => this.identity(window, signal, geometry));
@@ -898,13 +913,23 @@ class WinappBackend {
     const afterGeometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     if (!sameBounds(state.bounds, after.bounds) || !sameBounds(bounds(geometry.frameBounds), bounds(afterGeometry.frameBounds)) || !sameBounds(bounds(geometry.windowBounds), bounds(afterGeometry.windowBounds))) fail('window_moved', 'Window moved during observation; request a fresh observation.');
     let focused;
-    try { focused = await measure('focus', () => this.focused(window, signal, state.elements, state)); }
+    try { focused = await measure('focus', () => this.focused(window, signal, state.elements, reused ? undefined : state)); }
     catch (error) { if (signal?.aborted) throw error; focused = { available: false, code: error.code || 'focus_query_failed' }; }
+    if (reused && !focused.elementId) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
     if (window.processCreationTime !== undefined && afterGeometry.processCreationTime !== window.processCreationTime) fail('window_identity_changed', 'The selected process was replaced.');
     return { ...state, ...(documentRead ? { documentRead } : {}), window: { ...current, bounds: captured }, bounds: captured, uiaBounds: state.bounds, nativeWindowBounds: bounds(geometry.windowBounds), frameBounds: bounds(geometry.frameBounds), ...(Number.isInteger(afterGeometry.dpi) && afterGeometry.dpi > 0 ? { dpi: afterGeometry.dpi } : {}), ...(typeof afterGeometry.dpiAwareness === 'string' ? { dpiAwareness: afterGeometry.dpiAwareness } : {}), focused,
       targetState: { enabled: afterGeometry.enabled, minimized: afterGeometry.minimized, foreground: afterGeometry.foreground, ownerWindowId: afterGeometry.ownerWindowId ?? null, provenance: 'public-win32-dwm' },
       restoredFromMinimized: restored, ...(includeScreenshot ? { captureMethod: 'window-capture-dwm-bounds', actionCoordinateSpace: 'window-local-pixels', screenshot: { path: screenshotPath, mimeType: 'image/png', ...size } } : {}),
       ...(relatedWindows ? { relatedWindows } : {}) };
+  }
+  // The control list of an earlier observation under the window's root as it is now, or null when the
+  // root moved, changed its class, or can be a confirmation box, which is judged on the whole tree.
+  async knownState(window, signal, known) {
+    if (known.rootElementId !== undefined || !known.uiaBounds || typeof known.rootClassName !== 'string') return null;
+    const root = await this.served('root', window, signal);
+    if (!root || root.className !== known.rootClassName || mayConfirm(window, root.className) || !sameBounds(bounds(root.bounds), known.uiaBounds)) return null;
+    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, ...state } = known;
+    return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it
   // may have begun, the outcome stays unknown even if an error code was raised before input.
@@ -1016,18 +1041,17 @@ class WinappBackend {
       case 'invoke': verb = 'invoke'; positional = [choose(action.elementId)]; break;
       case 'accessibility_action': {
         const old = observation.elements.filter(item => item.id === action.elementId), current = fresh.elements.filter(item => item.id === action.elementId);
-        if (old.length !== 1 || current.length !== 1 || !Array.isArray(old[0].secondaryActions) || !old[0].secondaryActions.includes(action.action)
-          || !Array.isArray(current[0].secondaryActions) || !current[0].secondaryActions.includes(action.action) || old[0].automationId !== current[0].automationId
+        if (old.length !== 1 || current.length !== 1 || !offersAction(old[0], action.action) || !offersAction(current[0], action.action) || old[0].automationId !== current[0].automationId
           || old[0].className !== current[0].className) fail('stale_element', 'Named action or exact control binding changed. Observe again.');
         if (action.action === 'toggle' && old[0].toggleState !== current[0].toggleState) fail('stale_element', 'Toggle state changed since observation. Observe again.');
         positional = [choose(action.elementId)]; transport = 'exact-uia-pattern';
-        verb = 'invoke'; options = ['--action', action.action];
+        verb = action.action === 'focus' ? 'setfocus' : 'invoke'; options = ['--action', action.action];
         break;
       }
       case 'set_value': {
         positional = [choose(action.elementId), action.value];
         if (await this.fileDialogNameBox(window, signal, fresh.elements.find(element => element.id === action.elementId)))
-          fail('unsupported_action', 'The file dialog ignores a File name value set through UI Automation and would save under its previous name. Click the File name box, press ctrl+a and use type_text instead.', { outcome: 'not_dispatched' });
+          fail('unsupported_action', 'The file dialog ignores a File name value set through UI Automation and would save under its previous name. In one call: accessibility_action focus on this box, then ctrl+a and type_text.', { outcome: 'not_dispatched' });
         verb = 'set-value'; break;
       }
       default: fail('unsupported_action', `Unsupported action type: ${action.type}.`);
@@ -1056,7 +1080,7 @@ class WinappBackend {
     // Notepad dropped the second 16-character chunk). Enter and Tab may submit or move focus, so text
     // holding them is not checked.
     const checkText = action.type === 'type_text' && !/[\r\n\t]/.test(action.text);
-    let typedTarget, textBefore;
+    let typedTarget, textBefore, menuEscape = false;
     if (action.type === 'type_text' || action.type === 'press_key') {
       // The text is read before focus is verified, so focus cannot move unchecked between the read
       // and input: the observed focus must match the verified one. Without an observed focus, the
@@ -1069,9 +1093,12 @@ class WinappBackend {
         const whole = await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true, interactiveOnly: observation.interactiveOnly === true });
         focused = await this.focused(window, signal, whole.elements, whole);
       }
-      if (!focused.hasFocus) fail('focus_not_acquired', 'Keyboard focus could not be verified inside the exact selected window.');
+      // An open WinUI menu holds the focus in its own popup window, so the target has none. Escape is
+      // the key that closes it, and it is sent only while a menu the caller has seen is still there.
+      menuEscape = !focused.hasFocus && await this.closesSeenMenu(window, signal, observation, action);
+      if (!focused.hasFocus && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be verified inside the exact selected window.');
       if (observation.focused?.hasFocus && observation.focused.elementId !== focused.elementId) fail('focus_changed', 'Focused control changed since observation. Observe again.');
-      if (!focused.elementId) fail('focus_not_acquired', 'Keyboard focus could not be bound to an observed control inside the exact selected window.');
+      if (!focused.elementId && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be bound to an observed control inside the exact selected window.');
       if (action.expectedFocusElementId !== undefined && focused.elementId !== action.expectedFocusElementId) {
         fail('focus_changed', 'Activation did not preserve the intended typing control.', { outcome: 'not_dispatched' });
       }
@@ -1085,14 +1112,18 @@ class WinappBackend {
     progress.primary = true;
     let result, invokedByBridge = false, typedByBridge = false;
     try {
-      const target = action.type === 'invoke' || action.type === 'set_value' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      const target = action.type === 'invoke' || action.type === 'set_value' || verb === 'setfocus' ? fresh.elements.find(element => element.id === action.elementId) : null;
       if (target && target.name.length <= 1024 && !target.name.includes('\0')) {
-        result = action.type === 'invoke' ? await this.served('invoke', window, signal, [target.id, target.controlType, target.name])
+        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name])
           : await this.served('value', window, signal, [target.id, target.controlType, target.name, action.value]);
         if (action.type === 'set_value' && result && (result.performed !== true || result.operation !== 'value')) fail('invalid_native_response', 'Value receipt did not confirm the write.', { outcome: 'unknown' });
       }
+      if (verb === 'setfocus' && !result) fail('unsupported_action', 'This control cannot take the focus through UI Automation. Click it instead.', { outcome: 'not_dispatched', refusedBeforeSend: true });
+      if (verb === 'setfocus' && (result.performed !== true || result.operation !== 'setfocus')) fail('invalid_native_response', 'Focus receipt did not confirm the request.', { outcome: 'unknown' });
       invokedByBridge = Boolean(result);
       if (keyArgs) { result = await this.served('keys', window, signal, keyArgs); typedByBridge = Boolean(result); }
+      // The engine would bring the window to the front by itself; only the bridge refuses when it is not.
+      if (menuEscape && !typedByBridge) fail('foreground_not_target', 'Escape for the open menu was not sent: the exact window is not in front.', { outcome: 'not_dispatched', refusedBeforeSend: true });
       result ??= pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
         : await this.command(verb, ['-w', window.id, ...options, '--', ...positional], signal);
     } catch (error) {
@@ -1101,7 +1132,7 @@ class WinappBackend {
       if (verb === 'send-keys' && error.code === 'invalid_arguments' && /^Refusing to synthesize /.test(error.message)) {
         error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       }
-      if (pointerArgs && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
+      if ((pointerArgs || verb === 'setfocus') && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       throw error;
     }
     if (typedByBridge && (result.performed !== true || result.operation !== 'keys')) fail('invalid_native_response', 'Key receipt did not confirm the complete sequence.', { outcome: 'unknown' });

@@ -29,7 +29,9 @@ Read [operation-and-recovery.md](references/operation-and-recovery.md) before na
 - A click, drag start or wheel on a point that any other window covers is refused as `target_occluded` with `not_dispatched`. Move or close the covering window, or use the keyboard; nothing was pressed.
 - `foreground_not_target` or `foreground_elevated` on a window that Windows ranks above this session (run as administrator, or a program with `uiAccess`) is final for this session: Windows drops the click. Say so and let the person act there. Do not look for a way around it.
 - Typing and keys work in Store apps such as Calculator and Settings. A digit row or short text in one `type_text` replaces many button clicks.
-- Clicks, keys, wheel and typing cost about 0.1 s each and a drag about 0.6 s; the model turn between two actions costs far more. Choose the action that needs the fewest turns.
+- Start a drag on the item's icon or name. In a File Explorer row the empty part beside the name draws a selection frame instead, and the act still reports `completed`: check that the item moved.
+- `ctrl+z` in File Explorer undoes the last file operation of any Explorer window, also the person's own. Use it only for a change you made and have just seen happen.
+- Clicks, keys, wheel and typing cost about 0.1 s each and a drag about 0.4 s; the model turn between two actions costs far more. Choose the action that needs the fewest turns.
 
 ## Keep responses small
 

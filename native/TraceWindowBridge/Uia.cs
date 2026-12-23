@@ -312,6 +312,19 @@ internal static partial class Program
             performedAction = pattern switch { "InvokePattern" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
     }
 
+    // Gives the keyboard focus to one observed text field without the pointer, so a field that another
+    // window covers can still be typed into. The read after the action shows where the focus went.
+    private static void FocusElement(string[] args)
+    {
+        var (hwnd, pid) = UiaTarget(args, 6);
+        var element = Uia(() => Exact(hwnd, pid, args).Element);
+        GuardEnabled(hwnd, pid);
+        if (GetForegroundWindow() != hwnd) throw new BridgeException("foreground_not_target", "The target must be in front before its field takes the focus.");
+        try { element.SetFocus(); }
+        catch (Exception error) { throw new BridgeException("focus_failed", $"The application returned 0x{error.HResult:x8} for SetFocus; the effect is unknown."); }
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = "setfocus" });
+    }
+
     // Writes one value through ValuePattern. A control without it, or a read-only one, is left to the
     // engine, which knows more patterns and gives its own refusal. The reply never repeats the value.
     private static void SetElementValue(string[] args)

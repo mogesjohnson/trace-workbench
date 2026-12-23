@@ -74,3 +74,23 @@ test('MCP strict schema and shared parser admit only the bounded named actions; 
   assert.equal((await provider.doctor()).ready,true);assert.equal(provider.constraints.nativeSupport.actions.accessibility_action,undefined);
   const invalid=actionSupport();invalid.actions.accessibility_action.fallback=true;assert.equal(compatibleSupport(invalid),false);
 });
+test('focus is offered for enabled text fields without being listed, and never falls back to the engine', async () => {
+  const observation = item => ({ elements: [{ id: 'field', enabled: true, secondaryActions: [], ...item }] });
+  for (const controlType of ['Edit', 'Document', 'ComboBox']) assert.equal(validateAction(action('focus'), observation({ controlType })).action, 'focus');
+  for (const item of [{ controlType: 'Button' }, { controlType: 'ListItem' }, { controlType: 'TabItem' }, { controlType: 'Edit', enabled: false }])
+    assert.throws(() => validateAction(action('focus'), observation(item)), error => ['unsupported_action', 'unknown_element'].includes(error.code));
+  // Without a proper receipt the outcome is unknown; a control the bridge cannot serve is refused. No engine verb runs in either case.
+  for (const [serve, code, outcome] of [[null, 'invalid_native_response', 'unknown'], [{ performed: true, operation: 'setfocus' }, null],
+    [new BackendError('uia_not_served', 'Not served.'), 'unsupported_action', 'not_dispatched']]) {
+    const f = fixture(); f.state.control.type = 'Edit'; const snapshot = await f.snapshot(), run = f.backend.supervisor.run, asked = [];
+    f.backend.supervisor.run = async (provider, args, options) => {
+      if (provider !== 'bridge' || args[0] !== 'setfocus') return run(provider, args, options);
+      asked.push([args, options.mutating]); if (serve instanceof Error) throw serve;
+      return { stdout: JSON.stringify({ hwnd: '1234', pid: 456, ...serve }), stderr: '', exitCode: 0 };
+    };
+    const request = f.backend.act({ window, observation: snapshot, action: action('focus') });
+    if (code) await assert.rejects(request, error => error.code === code && error.details?.outcome === outcome); else assert.equal((await request).engine, 'public-uia');
+    assert.deepEqual(asked, [[['setfocus', '1234', '456', 'field', 'Edit', 'Same label'], true]]);
+    assert.equal(f.calls.some(call => call.provider !== 'bridge' && ['invoke', 'focus', 'set-value', 'send-keys', 'click'].includes(call.args[1])), false);
+  }
+});

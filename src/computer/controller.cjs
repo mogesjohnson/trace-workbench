@@ -34,7 +34,7 @@ function safeError(error) {
     if (recovery.button === 'left') result.recovery.button = 'left';
     if (recovery.method === 'public-win32-sendinput') result.recovery.method = recovery.method;
     if (recovery.method === 'declared-sendinput') result.recovery.method = recovery.method;
-    if (['native_drained', 'not_dispatched', 'process_exit_unconfirmed', 'cancelled', 'native_timeout', 'physical_escape', 'parent_exited', 'stdin_eof', 'normal_exit', 'operation_failed', 'input_release_unconfirmed'].includes(recovery.reason)) result.recovery.reason = recovery.reason;
+    if (['native_drained', 'not_dispatched', 'process_exit_unconfirmed', 'cancelled', 'native_timeout', 'physical_escape', 'parent_exited', 'stdin_eof', 'normal_exit', 'operation_failed', 'input_release_unconfirmed', 'owner_exited'].includes(recovery.reason)) result.recovery.reason = recovery.reason;
     if (typeof recovery.code === 'string' && /^[a-z_]{1,64}$/.test(recovery.code)) result.recovery.code = recovery.code;
   }
   if (Array.isArray(error.details?.preparation)) {
@@ -404,7 +404,7 @@ function createComputerController(options = {}) {
     session.window = current; session.observation = null;
     await record(session, { type: 'modal_followed', windowId: current.id, pid: current.pid });
   }
-  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline) {
+  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, keysNext = false) {
     if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
     const session = getSession(sessionId);
     signal = markedSignal(signal);
@@ -435,7 +435,7 @@ function createComputerController(options = {}) {
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -534,7 +534,8 @@ function createComputerController(options = {}) {
           changed = sequenceChange(action, base, seen, last, cover);
           if (changed) throw changed;
         }
-        last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base);
+        last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base,
+          !final && ['type_text', 'press_key'].includes(actions[index + 1].type));
       } catch (error) {
         if (!index) throw error; // nothing was sent: the same rejection as a single action
         const outcome = error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
@@ -547,6 +548,14 @@ function createComputerController(options = {}) {
     const completed = steps.filter(step => step.outcome === 'completed').length;
     const sequence = { requested: actions.length, completed, steps };
     if (completed === actions.length) return { ...last, sequence };
+    // A control list kept from before the last step may only serve the step it was kept for.
+    if (session.observation?.snapshot.elementsReused) {
+      const { snapshot } = session.observation; session.observation = null;
+      try {
+        await observeInternal(session, signal, { depth: snapshot.depth, mode: 'full', includeOffscreen: snapshot.includeOffscreen === true, screenshot: 'none', screenshotPreference: snapshot.screenshotPreference ?? 'full',
+          scope: snapshot.interactiveOnly ? { interactiveOnly: true } : {}, metrics: snapshot.metrics === true });
+      } catch { session.observation = null; }
+    }
     // The last fresh observation still authorizes one action when the stop came from a check here.
     const live = session.observation;
     // not_dispatched describes only the failed step; the sequence as a whole did send input.
@@ -558,21 +567,21 @@ function createComputerController(options = {}) {
     // No typed text, values, screenshots, or full window inventory in the journal.
     await fs.appendFile(path.join(session.directory, 'events.jsonl'), `${JSON.stringify({ at: new Date(now()).toISOString(), sessionId: session.id, ...event })}\n`);
   }
-  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false } = {}) {
+  async function observeInternal(session, signal, { depth = DEFAULT_DEPTH, mode = 'full', documentElementId, includeOffscreen = false, screenshot = mode === 'accessibility' ? 'none' : 'full', screenshotPreference = screenshot, scope = {}, metrics: reportMetrics = false, relatedImages = false, known } = {}) {
     // A valid selective read revokes input authority even if readiness/capture fails.
     if (mode !== 'full') session.observation = null;
     const metrics = createObservationMetrics({ clock: options.metricsClock,
       sample: observedBefore ? 'later-controller-attempt' : 'first-controller-attempt' });
     observedBefore = true;
     return metrics.run(async () => {
-      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages));
+      const result = await measure('observation', () => observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshot, screenshotPreference, scope, relatedImages, known));
       // Stage timings are diagnostics, so they are returned only on request.
       if (reportMetrics) result.metrics = metrics.snapshot();
       if (session.observation?.id === result.observationId) session.observation.snapshot.metrics = reportMetrics;
       return result;
     });
   }
-  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false) {
+  async function observeMeasured(session, signal, depth, mode, documentElementId, includeOffscreen, screenshotMode, screenshotPreference, { rootElementId, interactiveOnly = false }, relatedImages = false, known) {
     signal = markedSignal(signal);
     await lease.assert(session.id);
     await measure('identity', () => currentWindow(session, signal, mode === 'screenshot'));
@@ -588,6 +597,7 @@ function createComputerController(options = {}) {
       ...(mode === 'screenshot' ? { visualOnly: true } : {}),
       ...(includeOffscreen ? { includeOffscreen: true } : {}),
       ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
+      ...(known === undefined ? {} : { known }),
       ...(related ? { related: true } : {}), ...(relatedPrefix ? { relatedImagePrefix: relatedPrefix } : {}),
       ...(documentElementId === undefined ? {} : { documentElementId }) }));
     if (relatedPrefix && snapshot.relatedWindows?.available === true) relatedImageList = await readRelatedImages(snapshot.relatedWindows.windows, relatedPrefix);
