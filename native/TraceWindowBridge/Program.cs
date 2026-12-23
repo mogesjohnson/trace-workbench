@@ -285,7 +285,7 @@ internal static partial class Program
     }
     private static void Pointer(string[] args)
     {
-        if ((args.Length != 7 && !(args.Length is 8 or 9 && args[0] == "drag")) || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
+        if ((args.Length != 7 && !(args.Length is 8 or 9 && args[0] == "drag") && !(args.Length == 8 && args[0] == "click" && args[7].StartsWith("in:", StringComparison.Ordinal))) || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
             || !int.TryParse(args[3], out var x) || !int.TryParse(args[4], out var y))
             throw new BridgeException("invalid_arguments", "Pointer operation requires HWND PID physicalX physicalY and two bounded gesture arguments.");
         var drag = args[0] == "drag";
@@ -293,9 +293,17 @@ internal static partial class Program
         if (drag && (!int.TryParse(args[5], out toX) || !int.TryParse(args[6], out toY)))
             throw new BridgeException("invalid_arguments", "Drag requires physical end coordinates.");
         var inputs = drag ? [] : PointerInputs(args[0], args[5], args[6]);
-        var (button, modifiers) = Gesture(args.Length >= 8 ? args[7] : "left");
+        var (button, modifiers) = Gesture(drag && args.Length >= 8 ? args[7] : "left");
         var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
+        // "in:<HWND>": the popup of an open drop-down list, in the same process, that the clicked row lies in.
+        nint popup = 0;
+        if (!drag && args.Length == 8)
+        {
+            if (!long.TryParse(args[7][3..], out var inside) || inside <= 0) throw new BridgeException("invalid_arguments", "The popup must be a window handle.");
+            popup = new nint(inside);
+            if (GetWindowThreadProcessId(popup, out var owner) == 0 || owner != pid) throw new BridgeException("target_occluded", "The open list is gone or not a window of the target. Observe again.");
+        }
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()
         {
@@ -308,7 +316,7 @@ internal static partial class Program
             if (path.Any(point => point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Every drag point must be inside the exact target window.");
             var hit = WindowFromPoint(new Point { X = x, Y = y });
-            if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", $"Another window covers the requested point{Cover(hit, rect)}. Move it, or use an action without the pointer: invoke, set_value, or accessibility_action focus and then keys.");
+            if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) is var over && over != hwnd && (popup == 0 || over != popup)) throw new BridgeException("target_occluded", $"Another window covers the requested point{Cover(hit, rect)}. Move it, or use an action without the pointer: invoke, set_value, or accessibility_action focus and then keys.");
         }
         Ready();
         if (!SetCursorPos(x, y) || !GetCursorPos(out var cursor) || cursor.X != x || cursor.Y != y)

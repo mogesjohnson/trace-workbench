@@ -363,15 +363,17 @@ test('off-screen nodes are not sent unless asked for, and stay counted', async (
 
 test('a row of an open drop-down list may be clicked inside its own popup, anything else there may not', async () => {
   const window = { id: '1234', processId: 7, processCreationTime: '1' }, point = [{ x: 5, y: 6 }], row = { controlType: 'ListItem', name: 'Greek' };
-  const run = async (top, target, points = point) => {
+  const run = async (top, target, points = point, list = null) => {
     const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
     backend.bridge = async () => ({ method: 'public-win32-hit', points: points.map(item => ({ ...item, clear: false, coveredBy: { related: true } })) });
     backend.served = async () => top && { points: [{ ...point[0], ...top }] };
-    return backend.assertNoOwnPopup(window, undefined, points, target).then(() => 'clear', error => error.code);
+    return backend.assertNoOwnPopup(window, undefined, points, target, list).then(() => 'clear', error => error.code);
   };
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row), 'clear');
   assert.equal(await run({ type: 'ListItem', name: 'French' }, row), 'target_occluded');
   assert.equal(await run({ type: 'MenuItem', name: 'Greek' }, row), 'target_occluded');
+  assert.equal(await run({ type: 'List', name: 'English' }, row, point, { controlType: 'List', name: 'English' }), 'clear', 'Firefox names the list');
+  assert.equal(await run({ type: 'List', name: 'Other' }, row, point, { controlType: 'List', name: 'English' }), 'target_occluded');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, null), 'target_occluded', 'a click by position');
   assert.equal(await run(null, row), 'target_occluded', 'the bridge cannot tell');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row, [...point, ...point]), 'target_occluded', 'a drag');

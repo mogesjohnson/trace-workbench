@@ -482,8 +482,8 @@ class WinappBackend {
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
   // A row of an open drop-down list lies in such a popup itself: it may be clicked when what is on top at
-  // the point is that very row.
-  async assertNoOwnPopup(window, signal, points, row = null) {
+  // the point is that very row, or (Firefox) the list the row is in.
+  async assertNoOwnPopup(window, signal, points, row = null, list = null) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
       || result.points.some((item, index) => !object(item) || item.x !== points[index].x || item.y !== points[index].y || typeof item.clear !== 'boolean'
@@ -492,7 +492,7 @@ class WinappBackend {
     const covered = result.points.find(item => !item.clear && item.coveredBy.related);
     if (covered && row?.controlType === 'ListItem' && row.name && points.length === 1) {
       const top = (await this.served('at', window, signal, [String(covered.x), String(covered.y)]))?.points?.[0];
-      if (top?.x === covered.x && top.y === covered.y && top.type === 'ListItem' && top.name === row.name.slice(0, 120)) return;
+      if (top?.x === covered.x && top.y === covered.y && [row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))) return covered.coveredBy.windowId;
     }
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });
@@ -1211,7 +1211,13 @@ class WinappBackend {
     }
     // R21: activation leaves an open menu or tooltip in place, and winapp presses at screen points
     // without an occlusion check, so a popup of this window over a point would take the input.
-    if (hitPoints.length) await this.assertNoOwnPopup(window, signal, hitPoints, action.type === 'click' && action.elementId !== undefined ? fresh.elements.find(element => element.id === action.elementId) : null);
+    if (hitPoints.length) {
+      const named = elements => action.type === 'click' && action.elementId !== undefined ? elements?.find(element => element.id === action.elementId) : null;
+      // The fresh read may hold this one control only; the list around it is in the look it came from.
+      const row = named(fresh.elements), seenRow = named(observation.elements);
+      const popup = await this.assertNoOwnPopup(window, signal, hitPoints, row, seenRow && observation.elements.find(element => element.treeNodeId === seenRow.parentNodeId && element.controlType === 'List'));
+      if (popup && pointerArgs) pointerArgs.push(`in:${popup}`);
+    }
     // Typed text is checked against the focused control's text (D1: SendInput reported success while
     // Notepad dropped the second 16-character chunk). Enter and Tab may submit or move focus, so text
     // holding them is not checked.
