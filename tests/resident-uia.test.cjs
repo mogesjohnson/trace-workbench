@@ -223,6 +223,23 @@ test('a known control list replaces the tree read only while the root and the fo
   const box = await look({ processName: 'explorer', target: { ...window, processName: 'explorer' }, root: { className: '#32770' }, known: state => ({ ...state, rootClassName: '#32770' }) });
   assert.ok(box.trees >= 1); assert.equal(box.state.elementsReused, undefined);
 });
+test('before a click the known list serves only while the aimed control reads the same, and its place is the current one', async () => {
+  const look = async ({ element = {}, root = {}, known = {}, className = 'Main' } = {}) => {
+    const f = fixture(), first = await f.backend.observe({ window, includeScreenshot: false, related: true }), inner = f.backend.supervisor.run; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, bounds: rect, className, ...(args.length === 4 && element ? { element: { ...button, ...element } } : {}), ...root }) } : reply; };
+    const state = await f.backend.observe({ window, includeScreenshot: false, related: true, known: { ...first, rootClassName: className, aim: 'go', ...known } }).catch(error => error);
+    return { state, trees: sent(f, 'tree').length };
+  };
+  const same = await look(), moved = await look({ element: { x: button.x + 1 } });
+  assert.deepEqual([same.trees, same.state.elementsReused, same.state.aim], [0, true, undefined], String(same.state.message));
+  assert.equal(moved.trees, 0); assert.equal(moved.state.elements.find(item => item.id === 'go').bounds.x, button.x + 1);
+  for (const [name, options] of Object.entries({ renamed: { element: { name: 'Stop' } }, 'another type': { element: { type: 'Text' } }, 'scrolled away': { element: { isOffscreen: true } }, gone: { element: null }, 'not in the list': { known: { aim: 'other' } },
+    'the window moved': { root: { bounds: { ...rect, x: rect.x + 5 } } }, Firefox: { className: 'MozillaWindowClass' }, Edge: { className: 'Chrome_WidgetWin_1' }, 'a page': { known: { elements: [{ id: 'go', name: button.name, controlType: button.type }, { id: 'p', controlType: 'Document' }] } } })) {
+    const { state, trees } = await look(options);
+    assert.ok(trees >= 1, name); assert.equal(state.elementsReused, undefined, name);
+  }
+});
 test('an item the bridge has just selected and focused is named without a tree read, and a key goes only to it', async () => {
   const row = { ...button, selector: 'row9', name: 'row 9', type: 'ListItem', automationId: undefined };
   const run = async ({ chosen = true, focus = row, later = focus } = {}) => {

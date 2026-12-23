@@ -200,6 +200,21 @@ test('the control list is only carried over to a step that is a key or text, and
   assert.deepEqual(reads, [[1, true], [1, false]]);
   assert.ok(stopped.observationId); assert.ok(stopped.summary);
 });
+test('the look before a click reads only its control when what lies on top there is known, else the whole window', async t => {
+  const run = async (then, options = {}) => { const aims = [], c = await setup(t, { on: x => `top${x}`, ...options, seen: ({ known }) => { aims.push(known?.aim); return known ? { elementsReused: true } : {}; } });
+    aims.length = 0; const done = await c.act(click('a'), then); return { aims, done, sent: c.sent.length }; };
+  const point = { type: 'click', x: 65, y: 15 };
+  const all = await run([click('b'), point, { type: 'hover', elementId: 'a' }]);
+  assert.equal(all.done.outcome, 'completed'); assert.deepEqual(all.aims, ['b', 'c', 'a', undefined]);
+  // No answer about the place, a place without a control, or another kind of step: the whole window.
+  assert.deepEqual((await run([click('b')], { on: () => null })).aims, [undefined, undefined]);
+  assert.deepEqual((await run([click('b')], { on: undefined })).aims, [undefined, undefined]);
+  assert.deepEqual((await run([{ type: 'click', x: 150, y: 80 }])).aims, [undefined, undefined]);
+  assert.deepEqual((await run([{ type: 'drag', fromX: 1, fromY: 11, toX: 31, toY: 12 }])).aims, [undefined, undefined]);
+  // Something new on top still stops the click, and the caller gets a whole look.
+  const covered = await run([click('b')], { on: (x, sent) => sent ? 'menu' : 'b' });
+  assert.deepEqual([covered.done.error.code, covered.sent, covered.aims], ['sequence_point_changed', 1, ['b', undefined]]);
+});
 test('only a key right after the focus was proven on the chosen item may name that item without a whole read', async t => {
   const run = async (keysReach, next) => { const told = [], c = await setup(t, { native: keysReach ? { keysReach } : {}, seen: ({ known }) => { told.push(known?.focusOnChosen); return {}; } });
     told.length = 0; await c.act(click('a'), [next]); return told[0]; };
