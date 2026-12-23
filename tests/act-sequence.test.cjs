@@ -210,3 +210,13 @@ test('only a plain click on a text field followed by typing asks the look to wai
   assert.equal(await run({ ...click('b'), button: 'right' }, type), undefined);
   assert.equal(await run(click('b'), click('c')), undefined);
 });
+test('a key after a selection is sent only when the focus went to the item or its list', () => {
+  const { sequenceChange } = require('../src/computer/controller.cjs'), seen = { elements: [], bounds: { x: 0, y: 0, width: 9, height: 9 } };
+  const after = (keysReach, action) => sequenceChange(action, seen, seen, { outcome: 'completed', ...(keysReach ? { keysReach } : {}) })?.code;
+  const key = { type: 'press_key', key: 'delete' }, text = { type: 'type_text', text: 'a' };
+  for (const action of [key, text]) {
+    for (const reach of ['elsewhere', 'unknown']) assert.equal(after(reach, action), 'sequence_focus_elsewhere');
+    for (const reach of ['item', 'list', undefined]) assert.equal(after(reach, action), undefined);
+  }
+  assert.equal(after('elsewhere', { type: 'scroll', deltaX: 0, deltaY: 120 }), undefined);
+});

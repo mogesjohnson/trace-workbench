@@ -177,6 +177,9 @@ function sequenceChange(action, before, fresh, last, cover) {
   if (!before || !fresh) return stop('stale_observation', 'No fresh observation is available for the next step.');
   if (last?.ownedModal || fresh.targetState?.enabled === false) return stop('sequence_modal_opened', 'A dialog opened. Observe it before the next step.');
   if (last?.scopeLost) return stop('sequence_scope_lost', 'The observed part of the window is gone. Observe again.');
+  // A key goes to the focus, not to what was just selected: some applications move only the selection.
+  if (['press_key', 'type_text'].includes(action.type) && ['elsewhere', 'unknown'].includes(last?.keysReach))
+    return stop('sequence_focus_elsewhere', 'The item was selected, but the keyboard focus is not on it, so the key would act on something else. Observe before sending keys.');
   const same = (a, b) => a?.id === b?.id && a?.name === b?.name && a?.controlType === b?.controlType;
   if (action.elementId !== undefined) {
     const was = (before.elements ?? []).filter(item => item.id === action.elementId), now = (fresh.elements ?? []).filter(item => item.id === action.elementId);
@@ -472,7 +475,7 @@ function createComputerController(options = {}) {
       await reportModal(session, fresh, signal);
       const modal = fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {};
       if (returnObservation === 'full') return { ...completed, nativeResult, observation: fresh };
-      if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...modal };
+      if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...(nativeResult?.keysReach ? { keysReach: nativeResult.keysReach } : {}), ...modal };
       return { ...completed, nativeResult, observationId: fresh.observationId, summary: actSummary(baseline ?? observation.result, fresh), ...modal };
     } catch (error) {
       session.observation = null;

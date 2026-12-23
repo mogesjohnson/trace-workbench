@@ -331,9 +331,10 @@ internal static partial class Program
         var (hwnd, pid) = UiaTarget(args, 6);
         var select = args[0] == "select";
         IUIAutomationSelectionItemPattern? item = null;
+        IUIAutomationElement? source = null;
         var call = Uia<Action>(() =>
         {
-            var element = Exact(hwnd, pid, args).Element;
+            var element = source = Exact(hwnd, pid, args).Element;
             if (select) return (item = element.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern) is { } choice ? choice.Select : throw NotServed("The element cannot be selected.");
             return element.GetCurrentPattern(10017) is IUIAutomationScrollItemPattern scroll ? scroll.ScrollIntoView : throw NotServed("The element cannot scroll into view.");
         });
@@ -342,7 +343,8 @@ internal static partial class Program
         catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for {args[0]}; the effect is unknown."); }
         bool? selected = null;
         try { if (item is not null) selected = item.CurrentIsSelected != 0; } catch (Exception) { }
-        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = args[0], selected });
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = args[0], selected,
+            keysReach = item is null ? null : KeysReach(hwnd, (IUIAutomationElement)source!, Holder(item)) });
     }
 
     // Finds one item of a list by its exact name, also one a virtual list has not built yet, brings it into
@@ -374,7 +376,52 @@ internal static partial class Program
         try { if (choice is not null) selected = choice.CurrentIsSelected != 0; } catch (Exception) { }
         if (args[7] == "select" && choice is null) selected = false;
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "ItemContainerPattern", performed = true, operation = "finditem",
-            item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected } });
+            keysReach = choice is null ? null : KeysReach(hwnd, item, Holder(choice)), item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected } });
+    }
+
+    private static IUIAutomationElement? Holder(IUIAutomationSelectionItemPattern choice)
+    {
+        try { return choice.CurrentSelectionContainer; } catch (Exception) { return null; }
+    }
+
+    // Selecting an item does not always bring the keyboard along: a WPF DataGrid leaves the focus in another
+    // control, and a key after it would act there. So the item gets the focus when it does not have it yet, and
+    // the answer says where a key goes now: "item", "list" (its container itself), "elsewhere", or null if unread.
+    private static string? KeysReach(nint hwnd, IUIAutomationElement item, IUIAutomationElement? holder)
+    {
+        try
+        {
+            var place = FocusPlace(item, holder);
+            if (place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
+            try { item.SetFocus(); } catch (Exception) { }
+            place = FocusSoon(item, holder);
+            if (place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
+            // The row of a grid often takes no focus itself, its cells do. Only a cell: a button in the row
+            // would be pressed by the next Enter or Space.
+            const int focusable = 30009, gridCell = 30029; // UIA_IsKeyboardFocusable, UIA_IsGridItemPatternAvailable
+            var cell = Automation.CreateAndCondition(Automation.CreatePropertyCondition(focusable, true), Automation.CreatePropertyCondition(gridCell, true));
+            if (item.FindAllBuildCache(2, cell, NodeCache(ScopeElement)) is not { Length: > 0 } cells) return place;
+            try { cells.GetElement(0).SetFocus(); } catch (Exception) { }
+            return FocusSoon(item, holder);
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static string FocusSoon(IUIAutomationElement item, IUIAutomationElement? holder)
+    {
+        var place = FocusPlace(item, holder);
+        for (var i = 0; i < 4 && place == "elsewhere"; i++) { Thread.Sleep(10); place = FocusPlace(item, holder); }
+        return place;
+    }
+
+    private static string FocusPlace(IUIAutomationElement item, IUIAutomationElement? holder)
+    {
+        var walker = Automation.RawViewWalker;
+        var current = Automation.GetFocusedElementBuildCache(NodeCache(ScopeElement));
+        if (current is not null && holder is not null && Automation.CompareElements(current, holder) != 0) return "list";
+        for (var depth = 0; current is not null && depth < 12; depth++, current = walker.GetParentElement(current))
+            if (Automation.CompareElements(current, item) != 0) return "item";
+        return "elsewhere";
     }
 
     // Whether the text lies in view inside its control. A browser works out the places of text only once it is
@@ -596,7 +643,7 @@ internal static partial class Program
     [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomation
     {
-        void CompareElements(); void CompareRuntimeIds(); void GetRootElement(); void ElementFromHandle(); void ElementFromPoint(); void GetFocusedElement(); void GetRootElementBuildCache();
+        int CompareElements(IUIAutomationElement first, IUIAutomationElement second); void CompareRuntimeIds(); void GetRootElement(); void ElementFromHandle(); void ElementFromPoint(); void GetFocusedElement(); void GetRootElementBuildCache();
         IUIAutomationElement? ElementFromHandleBuildCache(nint hwnd, IUIAutomationCacheRequest request);
         IUIAutomationElement? ElementFromPointBuildCache(Point point, IUIAutomationCacheRequest request);
         IUIAutomationElement? GetFocusedElementBuildCache(IUIAutomationCacheRequest request);
@@ -664,7 +711,7 @@ internal static partial class Program
         int CurrentIsReadOnly { get; }
     }
     [ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IUIAutomationSelectionItemPattern { void Select(); void AddToSelection(); void RemoveFromSelection(); int CurrentIsSelected { get; } }
+    private interface IUIAutomationSelectionItemPattern { void Select(); void AddToSelection(); void RemoveFromSelection(); int CurrentIsSelected { get; } IUIAutomationElement? CurrentSelectionContainer { get; } }
     [ComImport, Guid("b488300f-d015-4f19-9c29-bb595e3645ef"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationScrollItemPattern { void ScrollIntoView(); }
     [ComImport, Guid("c690fdb2-27a8-423c-812d-429773c9084e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
