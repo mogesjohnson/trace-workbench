@@ -19,6 +19,7 @@ function fixture({ refuse = {}, ready = true, processName = 'fixture' } = {}) {
     if (verb === 'capture') { await fs.writeFile(args[3], png(100, 100), { flag: 'wx' }); value = { ...pinned, filePath: args[3], width: 100, height: 100 }; }
     else if (verb === 'screenshot') { const file = args[args.indexOf('--output') + 1]; await fs.writeFile(file, png(100, 100)); value = { hwnd: 1234, processId: 456, filePath: file, width: 100, height: 100 }; }
     else if (provider === 'bridge') value = { tree: { ...pinned, ...tree() }, root: { ...pinned, bounds: rect }, focus: { ...pinned, hasFocus: true, element: button }, invoke: { ...pinned, pattern: 'InvokePattern' },
+      finditem: { ...pinned, performed: true, operation: 'finditem', keysReach: null, item: { name: args[6], controlType: 'TreeItem', offscreen: false, selected: false, needsClick: true } },
       keys: { ...pinned, performed: true, operation: 'keys', inputEvents: 2 }, drag: { ...pinned, performed: true, operation: 'drag', inputEvents: 23 }, wheel: { ...pinned, performed: true, operation: 'wheel', inputEvents: 1 },
       hit: { ...pinned, method: 'public-win32-hit', points: Array.from({ length: (args.length - 3) / 2 }, (_, i) => ({ x: Number(args[3 + 2 * i]), y: Number(args[4 + 2 * i]), clear: true })) } }[verb] ?? geometry;
     else value = { status: { hwnd: 1234, processId: 456, processName, coordinateSpace: 'physical-screen-pixels' }, inspect: tree(), 'get-focused': { hasFocus: true, element: button }, invoke: { hwnd: 1234 }, 'send-keys': { hwnd: 1234 } }[verb];
@@ -245,6 +246,33 @@ test('an item the bridge has just selected and focused is named without a tree r
     const moved = await run({ later }); assert.deepEqual([moved.result.details?.outcome, moved.keys], ['not_dispatched', 0], later.name);
   }
 });
+test('a found row that the page would not hear of says that it needs a click, and no key follows it', async () => {
+  const f = withRoot(fixture(), { ...button, type: 'Tree' }), observation = await f.backend.observe({ window, includeScreenshot: false });
+  const result = await f.backend.act({ window, observation, action: { type: 'find_item', elementId: 'go', name: 'leaf 90', select: true } });
+  assert.deepEqual(result.item, { name: 'leaf 90', controlType: 'TreeItem', offscreen: false, selected: false, needsClick: true }); assert.equal(result.keysReach, 'unknown');
+  const missing = withRoot(fixture({ refuse: { finditem: 'item_not_found' } }), { ...button, type: 'Tree' });
+  const seen = await missing.backend.observe({ window, includeScreenshot: false });
+  await assert.rejects(missing.backend.act({ window, observation: seen, action: { type: 'find_item', elementId: 'go', name: 'leaf 900' } }), error => error.code === 'item_not_found' && error.details.outcome === 'not_dispatched');
+});
+test('a key from an item named by its focus alone names the neighbour the same way, but nothing of another kind', async () => {
+  const row = n => ({ ...button, selector: 'row' + n, name: 'row ' + n, type: 'ListItem', automationId: undefined, className: 'Row' });
+  const run = async (focus, follows = true) => {
+    const f = withRoot(fixture(), { ...button }, { className: 'Main' }), first = await f.backend.observe({ window, includeScreenshot: false, related: true });
+    const inner = f.backend.supervisor.run, old = { ...first.elements[0], id: 'row9', name: 'row 9', controlType: 'ListItem', className: 'Row' }; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      if (provider === 'bridge' && args[0] === 'focus') return { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: focus }) };
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), className: 'Main' }) } : reply; };
+    const state = await f.backend.observe({ window, includeScreenshot: false, related: true, known: { ...first, rootClassName: 'Main', elements: [...first.elements, old], focused: { hasFocus: true, elementId: 'row9' }, focusAdded: 'row9', ...(follows ? { focusFollows: true } : {}) } });
+    const trees = sent(f, 'tree').length; f.calls.length = 0;
+    const result = await f.backend.act({ window, observation: state, action: { type: 'press_key', key: 'down' } }).catch(error => error);
+    return { state, trees, result, keys: sent(f, 'keys').length };
+  };
+  const good = await run(row(10));
+  assert.deepEqual([good.trees, good.state.focused.elementId, good.state.focusAdded, good.state.focusFollows], [0, 'row10', 'row10', undefined]);
+  assert.deepEqual([good.result.performed, good.keys, good.state.elements.some(item => item.id === 'row9')], [true, 1, false], String(good.result.message));
+  assert.ok((await run(row(10), false)).trees >= 1);
+  for (const other of [{ ...row(10), type: 'Edit' }, { ...row(10), className: 'Other' }]) assert.ok((await run(other)).trees >= 1, other.type);
+});
 // Chromium builds a page's tree only after the first request: that read has no Document at all.
 test('the first look at a Chromium window waits for its page, once, and only there', async () => {
   const page = { selector: 'page', type: 'Document', x: 10, y: 20, width: 100, height: 80 }, full = { ...page, children: [{ ...button }] };
@@ -280,4 +308,27 @@ test('a look while the browser still loads waits for the new page once per load 
   assert.ok(slow[0] === 'c' && slow[1] && slow[2] > 3, 'a slow answer is waited for, bounded, then reported');
   assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'and only once per load');
   assert.deepEqual(await look([[undefined, doc('c')]]), ['c', false, 1], 'no reload button, no claim');
+});
+
+test('Firefox: the stop button says a page is loading, and only the page in front counts', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const doc = (name, more) => ({ selector: name, name, type: 'Document', value: `http://x/${name}`, ...rect, children: [{ selector: `${name}-text`, type: 'Text', ...rect }], ...more });
+  const bar = (id, ...pages) => [{ selector: 'bar', type: 'ToolBar', ...rect, children: [{ selector: 'load', type: 'Button', automationId: id, ...rect }] }, ...pages];
+  const idle = (...pages) => bar('reload-button', ...pages), busy = (...pages) => bar('stop-button', ...pages);
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let queue = [], reads = 0;
+  backend.served = async verb => { if (verb !== 'tree') return null; reads++; const children = queue.length > 1 ? queue.shift() : queue[0];
+    return { windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'MozillaWindowClass', ...rect, children }] }] }; };
+  const look = async (...answers) => { queue = answers; reads = 0; const got = await backend.inspect(window, undefined, 32, { awaitPage: true }); return [got.elements.some(e => e.id === 'b-text'), got.pageLoading === true, reads]; };
+  assert.deepEqual(await look(idle(doc('a', { children: [] })), idle(doc('a', { name: '' })), idle(doc('a'))), [false, false, 3], 'the first look waits for the content of the page');
+  assert.deepEqual(await look(busy(doc('a')), busy(doc('a')), idle(doc('b'))), [true, false, 3], 'the page before is not returned when the new one comes in time');
+  const back = { selector: 'panel', type: 'Pane', ...rect, isOffscreen: true, children: [doc('b')] };
+  assert.equal((await look(idle(back, doc('c'))))[0], false, 'nor is what is still marked on screen inside it');
+  await look(idle(doc('b')));
+  assert.deepEqual((await look(busy(back, doc('blank', { children: [] })), busy(back, doc('c')))).slice(1), [true, 2], 'a tab in the background is not the page');
+  const slow = await look(busy(doc('c'), back), busy(doc('c'), back));
+  assert.deepEqual([slow[1], slow[2]], [true, 1], 'content of the load is not waited for again');
+  await look(idle(doc('c')));
+  const late = await look(busy(doc('c')));
+  assert.ok(late[1] && late[2] > 3, 'a slow answer is waited for, bounded, then reported');
+  assert.deepEqual((await look(busy(doc('c')))).slice(1), [true, 1], 'and only once per load');
 });

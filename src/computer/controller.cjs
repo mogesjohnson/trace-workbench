@@ -447,10 +447,12 @@ function createComputerController(options = {}) {
       // The bridge has just proved that the focus is on the item it selected. That item is often new to the
       // caller's list, and naming this one control needs no second read of the whole window.
       const focusOnChosen = type => type === 'press_key' && nativeResult?.keysReach === 'item';
+      // After a key from such an item the focus is on its neighbour, just as new to the list.
+      const focusFollows = type => type === 'press_key' && checked.type === 'press_key' && snapshot.focusAdded !== undefined;
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : focusFollows(next) ? { ...snapshot, focusFollows: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }

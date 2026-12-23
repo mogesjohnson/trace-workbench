@@ -311,6 +311,7 @@ internal static partial class Program
         var (pattern, call) = Uia<(string, Action)>(() =>
         {
             var match = Exact(hwnd, pid, args);
+            RefuseUnheard(match.Element);
             object? Pattern(int id) => match.Element.GetCurrentPattern(id);
             if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
             if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
@@ -338,6 +339,58 @@ internal static partial class Program
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = "setfocus" });
     }
 
+    // Firefox marks a row of a web page's <select> list through UI Automation but never sends the page its
+    // change event, and a click on the row that is marked then sends none either. Such a row needs the
+    // pointer. A row the page built itself does hear it. UI Automation shows both alike (role, states, patterns);
+    // only the tag in Firefox's IAccessible2 attributes tells them apart, and a row without a known tag is refused.
+    // Radio buttons and the list of a combo box are left alone.
+    private static void RefuseUnheard(IUIAutomationElement element)
+    {
+        const int ControlType = 30003, FrameworkId = 30024, AriaRole = 30101, ListItem = 50007, TreeItem = 50024, ComboBox = 50003;
+        // No row of a page's tree is heard, whichever tag it has: Firefox takes the call and nothing happens.
+        if (element.GetCurrentPropertyValue(ControlType) is TreeItem && element.GetCurrentPropertyValue(FrameworkId) is "Gecko" && element.GetCurrentPropertyValue(AriaRole) is "treeitem") throw Unheard();
+        if (element.GetCurrentPropertyValue(ControlType) is not ListItem || element.GetCurrentPropertyValue(FrameworkId) is not "Gecko" || element.GetCurrentPropertyValue(AriaRole) is not "option") return;
+        var walker = Automation.RawViewWalker;
+        IUIAutomationElement? above = element;
+        for (var i = 0; i < 3 && (above = walker.GetParentElement(above)) is not null; i++) if (above.GetCurrentPropertyValue(ControlType) is ComboBox) return;
+        if (GeckoTag(element) is { } tag && tag != "option") return;
+        throw Unheard();
+    }
+    private static BridgeException Unheard() => new("page_not_told", "In Firefox a page may not notice a row picked this way, so nothing was done. Click the row instead (scroll_into_view first if it is off screen).");
+
+    // The HTML tag behind a Firefox control, or null when it cannot be told. The last number of its UIA runtime id
+    // is its MSAA child id. Firefox registers the proxy for IAccessible2 when it is installed.
+    private static string? GeckoTag(IUIAutomationElement element)
+    {
+        const int RuntimeId = 30000;
+        try
+        {
+            if (element.GetCurrentPropertyValue(RuntimeId) is not int[] { Length: 4 } id || id[0] != 42) return null;
+            if (AccessibleObjectFromEvent(id[1], ObjidClient, id[3], out var found, out var child) != 0 || found is not IAccessibleServices services || child is not (null or 0)) return null;
+            var service = typeof(IAccessible2).GUID;
+            // The first question to a page can come back empty; the second one is answered.
+            for (var i = 0; i < 2; i++)
+                if (services.QueryService(ref service, ref service, out var described) == 0 && described is IAccessible2 item && item.Attributes(out var text) == 0 && text is not null
+                    && text.Split(';').FirstOrDefault(part => part.StartsWith("tag:", StringComparison.Ordinal)) is { } tag) return tag[4..].ToLowerInvariant();
+        }
+        catch (Exception) { }
+        return null;
+    }
+    private const int ObjidClient = -4;
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromEvent(nint hwnd, int objectId, int childId, [MarshalAs(UnmanagedType.IUnknown)] out object? accessible, [MarshalAs(UnmanagedType.Struct)] out object? child);
+    [ComImport, Guid("6d5140c1-7436-11ce-8034-00aa006009fa"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAccessibleServices { [PreserveSig] int QueryService(ref Guid service, ref Guid wanted, [MarshalAs(UnmanagedType.IUnknown)] out object? found); }
+    // IDispatch (4), IAccessible (21) and the first 17 of IAccessible2 stand before the one that is used.
+    [ComImport, Guid("e89f726e-c4f4-4c19-bb19-b647d7fa8478"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAccessible2
+    {
+        void D1(); void D2(); void D3(); void D4();
+        void A1(); void A2(); void A3(); void A4(); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); void A14(); void A15(); void A16(); void A17(); void A18(); void A19(); void A20(); void A21();
+        void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); void B8(); void B9(); void B10(); void B11(); void B12(); void B13(); void B14(); void B15(); void B16(); void B17();
+        [PreserveSig] int Attributes([MarshalAs(UnmanagedType.BStr)] out string? attributes);
+    }
+
     // Selects one observed item without opening it, or lets it scroll itself into view. No pointer.
     private static void SelectOrReveal(string[] args)
     {
@@ -348,6 +401,7 @@ internal static partial class Program
         var call = Uia<Action>(() =>
         {
             var element = source = Exact(hwnd, pid, args).Element;
+            if (select) RefuseUnheard(element);
             if (select) return (item = element.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern) is { } choice ? choice.Select : throw NotServed("The element cannot be selected.");
             return element.GetCurrentPattern(10017) is IUIAutomationScrollItemPattern scroll ? scroll.ScrollIntoView : throw NotServed("The element cannot scroll into view.");
         });
@@ -366,9 +420,11 @@ internal static partial class Program
     {
         var (hwnd, pid) = UiaTarget(args, 8);
         if (args[6].Length is 0 or > 1024 || args[6].Contains('\0') || args[7] is not ("show" or "select")) throw new BridgeException("invalid_arguments", "The item name or the operation exceeds its bound.");
+        var web = false;
         var item = Uia(() =>
         {
-            if (Exact(hwnd, pid, args).Element.GetCurrentPattern(10019) is not IUIAutomationItemContainerPattern list) throw NotServed("The element cannot look up its items.");
+            var holder = Exact(hwnd, pid, args).Element;
+            if (holder.GetCurrentPattern(10019) is not IUIAutomationItemContainerPattern list) { web = true; return WebItem(holder, args[6]); }
             var found = list.FindItemByProperty(null, UiaName, args[6]) ?? throw new BridgeException("item_not_found", "The list holds no item with exactly this name.");
             if (list.FindItemByProperty(found, UiaName, args[6]) is not null) throw new BridgeException("item_ambiguous", "The list holds this name more than once.");
             return found;
@@ -376,12 +432,17 @@ internal static partial class Program
         GuardEnabled(hwnd, pid);
         IUIAutomationSelectionItemPattern? choice = null;
         UiaNode node;
+        var click = false;
         try
         {
             // An item outside the built part offers only Realize; its other patterns exist after it.
             if (item.GetCurrentPattern(10020) is IUIAutomationVirtualizedItemPattern far) far.Realize();
             (item.GetCurrentPattern(10017) as IUIAutomationScrollItemPattern)?.ScrollIntoView();
-            if (args[7] == "select") { choice = item.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern; choice?.Select(); }
+            // A row the page would not hear of is only shown; the answer says that it needs the click.
+            if (args[7] == "select") try { RefuseUnheard(item); } catch (BridgeException) { click = true; }
+            if (args[7] == "select" && !click) { choice = item.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern; choice?.Select(); }
+            // A browser scrolls and selects a moment after the call; what it says before that is the old state.
+            for (var i = 0; web && i < 20 && (item.GetCurrentPropertyValue(UiaOffscreen) is true || choice is not null && choice.CurrentIsSelected == 0); i++) Thread.Sleep(10);
             node = ReadNode(item.BuildUpdatedCache(NodeCache(ScopeElement)) ?? throw new InvalidOperationException());
         }
         catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for the item; the effect is unknown."); }
@@ -389,7 +450,30 @@ internal static partial class Program
         try { if (choice is not null) selected = choice.CurrentIsSelected != 0; } catch (Exception) { }
         if (args[7] == "select" && choice is null) selected = false;
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "ItemContainerPattern", performed = true, operation = "finditem",
-            keysReach = choice is null ? null : KeysReach(hwnd, item, Holder(choice)), item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected } });
+            keysReach = choice is null ? null : KeysReach(hwnd, item, Holder(choice)), item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected, needsClick = click ? true : (bool?)null } });
+    }
+
+    // The lists of a web page look nothing up, but every row the page has built is in the tree, also one out of
+    // view. Only for browsers: elsewhere a list may hold rows that are not in the tree, and a missing or a second
+    // one would go unnoticed.
+    private static IUIAutomationElement WebItem(IUIAutomationElement holder, string name)
+    {
+        const int FrameworkId = 30024, ExpandCollapse = 30070, ListItem = 50007, TabItem = 50019, TreeItem = 50024, DataItem = 50029, Hyperlink = 50005;
+        if (holder.GetCurrentPropertyValue(FrameworkId) is not ("Gecko" or "Chrome")) throw NotServed("The element cannot look up its items.");
+        var same = holder.FindAllBuildCache(ScopeDescendants, Automation.CreatePropertyCondition(UiaName, name), NodeCache(ScopeElement));
+        List<IUIAutomationElement> rows = [], links = [];
+        for (var i = 0; i < (same?.Length ?? 0); i++)
+        {
+            var one = same!.GetElement(i);
+            if (one.CachedControlType is ListItem or TabItem or TreeItem or DataItem) rows.Add(one);
+            else if (one.CachedControlType is Hyperlink) links.Add(one);
+        }
+        // The rows of a plain list of links have no name of their own; the link in them has it.
+        if (rows.Count == 0) rows = links;
+        if (rows.Count > 1) throw new BridgeException("item_ambiguous", "The list holds this name more than once.");
+        if (rows.Count == 1) return rows[0];
+        throw new BridgeException("item_not_found", holder.GetCurrentPropertyValue(ExpandCollapse) is 0 ? "The list is closed and shows no items. Expand it first."
+            : "The page's list holds no item with exactly this name now. Some pages build further rows only while scrolling.");
     }
 
     private static IUIAutomationElement? Holder(IUIAutomationSelectionItemPattern choice)
@@ -695,7 +779,7 @@ internal static partial class Program
     {
         void SetFocus(); void GetRuntimeId(); void FindFirst(); void FindAll(); void FindFirstBuildCache();
         IUIAutomationElementArray? FindAllBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest request);
-        IUIAutomationElement? BuildUpdatedCache(IUIAutomationCacheRequest request); void GetCurrentPropertyValue(); void GetCurrentPropertyValueEx();
+        IUIAutomationElement? BuildUpdatedCache(IUIAutomationCacheRequest request); [return: MarshalAs(UnmanagedType.Struct)] object? GetCurrentPropertyValue(int propertyId); void GetCurrentPropertyValueEx();
         [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValue(int property);
         [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValueEx(int property, int ignoreDefault);
         void GetCurrentPatternAs(); void GetCachedPatternAs();

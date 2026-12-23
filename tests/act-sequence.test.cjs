@@ -209,6 +209,14 @@ test('only a key right after the focus was proven on the chosen item may name th
   assert.equal(await run('item', { type: 'type_text', text: 'x' }), undefined);
   assert.equal(await run('item', click('b')), undefined);
 });
+test('a second key after a chosen item may follow the focus to its neighbour, other steps may not', async t => {
+  const run = async (then, after) => { let acts = 0; const told = [], c = await setup(t, { native: { get keysReach() { return acts++ ? undefined : 'item'; } }, seen: ({ known }) => { told.push(known?.focusFollows); return {}; }, after: () => after }); told.length = 0; await c.act(click('a'), then); return told; };
+  const key = { type: 'press_key', key: 'down' }, added = { focusAdded: 'a' };
+  assert.deepEqual(await run([key, key, key], added), [undefined, true, true, undefined]);
+  assert.equal((await run([key, { type: 'type_text', text: 'x' }], added))[1], undefined);
+  assert.equal((await run([key, click('b')], added))[1], undefined);
+  assert.equal((await run([key, key], {}))[1], undefined);
+});
 test('only a plain click on a text field followed by typing asks the look to wait for the focus', async t => {
   const waits = [], elements = [button('a', 0), button('b', 30, { controlType: 'Edit' }), button('c', 60)], seen = ({ awaitFocus }) => { waits.push(awaitFocus); return { elements }; };
   const run = async (first, next) => { const c = await setup(t, { seen }); waits.length = 0; const done = await c.act(first, [next]); assert.equal(done.outcome, 'completed'); return waits[0]; };
