@@ -31,6 +31,10 @@ Read [operation-and-recovery.md](references/operation-and-recovery.md) before na
 - Typing and keys work in Store apps such as Calculator and Settings. A digit row or short text in one `type_text` replaces many button clicks.
 - Start a drag on the item's icon or name. In a File Explorer row the empty part beside the name draws a selection frame instead, and the act still reports `completed`: check that the item moved.
 - `ctrl+z` in File Explorer undoes the last file operation of any Explorer window, also the person's own. Use it only for a change you made and have just seen happen.
+- `click` takes `modifiers` (`ctrl`, `shift`, `alt`) and `count` 1 to 3: ctrl adds a file to a selection, shift selects a range, three clicks select a paragraph. `drag` takes `button` and `modifiers`: ctrl+drag copies in File Explorer. Ctrl also adds to what is selected already, so select the item itself first or the others go along.
+- To select text with the mouse, drag over it. Text that is marked already would be moved instead: click elsewhere first.
+- `hover` shows a tip or a hover menu without pressing. It waits at most `ms` (default 1200) and ends as soon as one opens; its text is in `summary.relatedWindows` of the same answer.
+- Two separate acts on the same item within half a second can count as a double click and open it.
 - Clicks, keys, wheel and typing cost about 0.1 s each and a drag about 0.4 s; the model turn between two actions costs far more. Choose the action that needs the fewest turns.
 
 ## Keep responses small

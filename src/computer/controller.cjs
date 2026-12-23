@@ -205,7 +205,7 @@ function sequenceChange(action, before, fresh, last, cover) {
 function sequencePoints(action, observation) {
   if (action.type === 'drag') return [[action.fromX, action.fromY], [action.toX, action.toY]];
   if (action.x !== undefined) return [[action.x, action.y]];
-  const box = action.type === 'click' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
+  const box = action.type === 'click' || action.type === 'hover' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
   return box ? [[Math.round(box.x + box.width / 2) - observation.bounds.x, Math.round(box.y + box.height / 2) - observation.bounds.y]] : [];
 }
 // Smallest onscreen element that contains a window-local point.

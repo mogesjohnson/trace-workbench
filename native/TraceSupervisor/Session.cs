@@ -612,7 +612,7 @@ internal static class SupervisorSelfTest
 
     public static object Run()
     {
-        static void Require(bool condition) { if (!condition) throw new TraceError("selftest_failed", "A non-input supervisor contract check failed."); }
+        static void Require(bool condition, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0) { if (!condition) throw new TraceError("selftest_failed", "A non-input supervisor contract check failed (Session.cs line " + line + ")."); }
         Stdio.TestInput();
         var self = ProcessIdentity.Self();
         using var same = self.OpenExact(); Require(same is not null);
@@ -639,7 +639,11 @@ internal static class SupervisorSelfTest
             Require(!InputState.ReleaseCore(declaration.Keys, _ => true, _ => { }, _ => { }).Released);
         }
         Require(InputDeclaration.For("bridge", ["wheel", "1", "2", "30", "40", "120", "-120"], [], true).Keys.Length == 0);
-        foreach (var args in new[] { new[] { "click", "1", "2", "30", "40", "middle", "2" }, new[] { "click", "1", "2", "30", "40", "unknown", "1" } })
+        Require(InputDeclaration.For("bridge", ["click", "1", "2", "30", "40", "none", "0"], [], true).Keys.Length == 0);
+        Require(InputDeclaration.For("bridge", ["click", "1", "2", "30", "40", "ctrl+shift+left", "1"], [], true).Keys.ToHashSet().SetEquals([1, 0xA0, 0xA1, 0xA2, 0xA3]));
+        Require(InputDeclaration.For("bridge", ["drag", "1", "2", "30", "40", "50", "60", "alt+right"], [], true).Keys.ToHashSet().SetEquals([2, 0xA4, 0xA5]));
+        Require(InputDeclaration.For("bridge", ["drag", "1", "2", "30", "40", "50", "60"], [], true).Keys.SequenceEqual(new[] { 1 }));
+        foreach (var args in new[] { new[] { "click", "1", "2", "30", "40", "ctrl+ctrl+left", "1" }, new[] { "click", "1", "2", "30", "40", "win+left", "1" }, new[] { "click", "1", "2", "30", "40", "middle", "2" }, new[] { "click", "1", "2", "30", "40", "unknown", "1" } })
         {
             var refused = false;
             try { InputDeclaration.For("bridge", args, [], true); } catch (TraceError) { refused = true; }
@@ -672,7 +676,7 @@ internal static class SupervisorSelfTest
         now = 0; polls = 0;
         Require(InputState.AwaitForeground(() => 7, _ => polls++, () => now, 25, 1000) == 0 && polls == 0);
         Require(InputState.ForegroundPollMs == 25 && InputState.ForegroundWaitCapMs == 1000);
-        PinSelfTest(Require);
+        PinSelfTest(ok => Require(ok));
         var serialized = JsonSerializer.Serialize(new RecoveryRecord(1, "test", self, self, [1, 0xA2], [97], "intent", "test"));
         var restored = JsonSerializer.Deserialize<RecoveryRecord>(serialized)!;
         Require(restored.Supervisor == self && restored.Child == self && restored.Keys.SequenceEqual(new[] { 1, 0xA2 }) && restored.Unicode.SequenceEqual(new[] { 97 }));

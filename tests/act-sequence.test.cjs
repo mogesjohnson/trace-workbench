@@ -175,7 +175,7 @@ test('the MCP tool takes a full sequence and refuses a malformed step before inp
   const client = new Client({ name: 'sequence', version: '1.0.0' }); await client.connect(near);
   t.after(async () => { await client.close(); await server.close(); });
   const call = then => client.callTool({ name: 'trace_computer_act', arguments: { sessionId: c.sessionId, observationId: c.observationId, action: click('a'), then } });
-  const bad = await call([{ type: 'click', elementId: 'b', count: 3 }]).catch(error => ({ isError: true, error }));
+  const bad = await call([{ type: 'click', elementId: 'b', count: 4 }]).catch(error => ({ isError: true, error }));
   assert.equal(bad.isError, true); assert.equal(c.sent.length, 0);
   const full = await call(Array.from({ length: 15 }, (_, i) => i % 2 ? { type: 'click', x: 35, y: 15, button: 'left', count: 1 } : { type: 'drag', fromX: 1, fromY: 11, toX: 31, toY: 12 }));
   assert.equal(full.isError, undefined, JSON.stringify(full.content?.[0])); assert.equal(full.structuredContent.sequence.completed, 16); assert.equal(c.sent.length, 16);

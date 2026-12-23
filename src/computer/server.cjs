@@ -19,11 +19,15 @@ const wheelDelta = z.union([
 
 // Strict alternatives make coordinate clicks and accessibility clicks distinct.
 // Extra fields never disappear silently before reaching the desktop controller.
-const clickOptions = { button: z.enum(['left', 'right', 'middle']).optional(), count: z.number().int().min(1).max(2).optional() };
+const clickOptions = { button: z.enum(['left', 'right', 'middle']).optional(), count: z.number().int().min(1).max(3).optional(),
+  modifiers: z.array(z.enum(['ctrl', 'shift', 'alt'])).min(1).max(3).optional().describe('Keys held during the click, e.g. ctrl to add to a selection, shift for a range.') };
+const hoverMs = { ms: z.number().int().min(0).max(LIMITS.hoverMs).optional().describe('Longest rest before the next look, default 1200; it ends as soon as a tip or menu opens.') };
 const actionSchema = z.union([
   z.strictObject({ type: z.literal("activate") }),
   z.strictObject({ type: z.literal("click"), ...point, ...clickOptions }),
   z.strictObject({ type: z.literal("click"), elementId, ...clickOptions }),
+  z.strictObject({ type: z.literal("hover"), ...point, ...hoverMs }),
+  z.strictObject({ type: z.literal("hover"), elementId, ...hoverMs }),
   z.strictObject({ type: z.literal("type_text"), text: z.string().min(1).max(LIMITS.text).regex(/^[^\0]*$/).describe('1–8192 UTF-16 code units without NUL; supplementary characters use two units.'),
     expectedFocusElementId: elementId.optional().describe('Optional intended typing control from current bound focus; checked again after activation.') }),
   z.strictObject({ type: z.literal("press_key"), key: z.string().min(1).max(LIMITS.key).regex(new RegExp(KEY_PATTERN)) }),
@@ -35,7 +39,7 @@ const actionSchema = z.union([
     deltaX: z.union([z.literal(0), wheelDelta]), deltaY: z.union([z.literal(0), wheelDelta]) }),
   z.strictObject({
     type: z.literal("drag"), fromX: coordinate, fromY: coordinate,
-    toX: coordinate, toY: coordinate,
+    toX: coordinate, toY: coordinate, button: clickOptions.button, modifiers: clickOptions.modifiers,
   }),
   z.strictObject({ type: z.literal("invoke"), elementId }),
   z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS).describe('expand|collapse|toggle as listed in secondaryActions; focus for any enabled Edit, Document or ComboBox, without the pointer.') }),

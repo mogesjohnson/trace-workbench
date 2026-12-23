@@ -1,7 +1,7 @@
 'use strict';
 
 // Effective TRACE limits for the pinned provider, not every operation its CLI accepts.
-const LIMITS = Object.freeze({ text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120 });
+const LIMITS = Object.freeze({ text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120, hoverMs: 2000 });
 const KEY_NAMES = ['ENTER', 'RETURN', 'TAB', 'ESC', 'ESCAPE', 'BACKSPACE', 'DELETE', 'HOME', 'END', 'PAGEUP', 'PAGEDOWN', 'LEFT', 'RIGHT', 'UP', 'DOWN', 'SPACE'];
 const MODIFIERS = ['CTRL', 'CONTROL', 'ALT', 'SHIFT'];
 const alternatives = words => words.map(word => word.replace(/[A-Z]/g, letter => `[${letter}${letter.toLowerCase()}]`)).join('|');
@@ -19,9 +19,10 @@ const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle', 'fo
 const FOCUS_TYPES = new Set(['Edit', 'Document', 'ComboBox']);
 const offersAction = (element, name) => name === 'focus' ? element.enabled !== false && FOCUS_TYPES.has(element.controlType)
   : Array.isArray(element.secondaryActions) && element.secondaryActions.includes(name);
+const BUTTONS = Object.freeze(['left', 'right', 'middle']), POINTER_MODIFIERS = Object.freeze(['ctrl', 'shift', 'alt']);
 const FIELDS = {
-  activate: [], click: ['x', 'y', 'elementId', 'button', 'count'], type_text: ['text', 'expectedFocusElementId'], press_key: ['key'],
-  scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY'],
+  activate: [], click: ['x', 'y', 'elementId', 'button', 'count', 'modifiers'], hover: ['x', 'y', 'elementId', 'ms'], type_text: ['text', 'expectedFocusElementId'], press_key: ['key'],
+  scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY', 'button', 'modifiers'],
   invoke: ['elementId'], set_value: ['elementId', 'value'],
   accessibility_action: ['elementId', 'action'],
 };
@@ -44,16 +45,25 @@ function parseAction(action) {
   const point = (x, y) => {
     if (![action[x], action[y]].every(value => Number.isInteger(value) && value >= 0)) reject('invalid_coordinates', 'Use nonnegative integer coordinates.');
   };
+  const gesture = () => {
+    if (action.button !== undefined && !BUTTONS.includes(action.button)) reject('unsupported_action', 'Choose left, right or middle.');
+    if (action.modifiers !== undefined && (!Array.isArray(action.modifiers) || !action.modifiers.length || new Set(action.modifiers).size !== action.modifiers.length
+      || action.modifiers.some(name => !POINTER_MODIFIERS.includes(name)))) reject('unsupported_action', 'Choose ctrl, shift or alt, each at most once.');
+  };
+  const place = () => {
+    if (action.elementId === undefined) return point('x', 'y');
+    if (action.x !== undefined || action.y !== undefined) reject('invalid_action', 'Choose elementId or coordinates, not both.');
+    text('elementId', LIMITS.elementId);
+  };
   switch (action.type) {
+    case 'hover':
+      if (action.ms !== undefined && (!Number.isInteger(action.ms) || action.ms < 0 || action.ms > LIMITS.hoverMs)) reject('invalid_action', 'ms must be a whole number from 0 to 2000.');
+      place(); break;
     case 'click':
-      if (action.button !== undefined && !['left', 'right', 'middle'].includes(action.button)) reject('unsupported_action', 'Choose left, right or middle.');
-      if (action.count !== undefined && ![1, 2].includes(action.count)) reject('unsupported_action', 'Click count must be 1 or 2.');
-      if (action.count === 2 && (action.button ?? 'left') !== 'left') reject('unsupported_action', 'Double-click supports the left button only.');
-      if (action.elementId !== undefined) {
-        if (action.x !== undefined || action.y !== undefined) reject('invalid_action', 'Choose elementId or coordinates, not both.');
-        text('elementId', LIMITS.elementId);
-      } else point('x', 'y');
-      break;
+      gesture();
+      if (action.count !== undefined && ![1, 2, 3].includes(action.count)) reject('unsupported_action', 'Click count must be 1, 2 or 3.');
+      if (action.count > 1 && (action.button ?? 'left') !== 'left') reject('unsupported_action', 'Repeated clicks support the left button only.');
+      place(); break;
     case 'type_text':
       text('text', LIMITS.text);
       if (action.expectedFocusElementId !== undefined) text('expectedFocusElementId', LIMITS.elementId);
@@ -72,7 +82,7 @@ function parseAction(action) {
       }
       if (action.deltaX !== 0 || !action.deltaY || action.deltaY % LIMITS.wheelStep) reject('unsupported_action', 'Use vertical 120-unit wheel notches, positive down; horizontal scroll is unavailable.');
       break;
-    case 'drag': point('fromX', 'fromY'); point('toX', 'toY'); break;
+    case 'drag': gesture(); point('fromX', 'fromY'); point('toX', 'toY'); break;
     case 'invoke': text('elementId', LIMITS.elementId); break;
     case 'accessibility_action':
       text('elementId', LIMITS.elementId);
@@ -91,7 +101,7 @@ function validateAction(action, observation) {
     reject('focus_changed', 'Expected typing focus must match one enabled control in the current observation.');
   }
   const points = action.type === 'drag' ? [['fromX', 'fromY'], ['toX', 'toY']]
-    : action.type === 'scroll' || (action.type === 'click' && action.elementId === undefined) ? [['x', 'y']] : [];
+    : action.type === 'scroll' || (['click', 'hover'].includes(action.type) && action.elementId === undefined) ? [['x', 'y']] : [];
   for (const [x, y] of points) {
     if (action[x] >= observation.bounds.width || action[y] >= observation.bounds.height) reject('invalid_coordinates', 'Use integer coordinates inside the observed window.');
   }
@@ -123,7 +133,7 @@ function actionSupport(observationTtlMs = 60000) {
     actions: {
       activate: { target: 'session-window' },
       click: { targets: ['point', 'elementId'], button: 'left', count: 1, pointTransport: 'same-point-button-down-up',
-        variants: { buttons: ['left', 'right', 'middle'], counts: [1, 2], doubleButton: 'left', transport: 'supervised-public-win32', requiresSupervisor: true } },
+        variants: { buttons: ['left', 'right', 'middle'], counts: [1, 2, 3], doubleButton: 'left', modifiers: [...POINTER_MODIFIERS], transport: 'supervised-public-win32', requiresSupervisor: true } },
       type_text: { minLength: 1, maxLength: LIMITS.text, nul: false },
       press_key: { pattern: LEGACY_KEY_PATTERN, maxLength: LIMITS.key, caseSensitive: false,
         modifiers: [...MODIFIERS], namedKeys: [...KEY_NAMES], normalization: { CONTROL: 'ctrl', RETURN: 'enter' },
@@ -133,7 +143,8 @@ function actionSupport(observationTtlMs = 60000) {
         nonzero: true, positive: 'down', target: 'smallest-enabled-onscreen-element-containing-point', placement: 'element-center',
         point: { maxAbsDelta: LIMITS.wheel, step: LIMITS.wheelStep, nonzeroPair: true, positiveX: 'right', positiveY: 'down',
           order: ['y', 'x'], placement: 'requested-point', requiresSupervisor: true, transport: 'supervised-public-win32' } },
-      drag: { targets: ['fromPoint', 'toPoint'], button: 'left' },
+      drag: { targets: ['fromPoint', 'toPoint'], button: 'left', buttons: [...BUTTONS], modifiers: [...POINTER_MODIFIERS] },
+      hover: { targets: ['point', 'elementId'], maxMs: LIMITS.hoverMs, requiresSupervisor: true },
       invoke: { target: 'enabled-elementId' },
       accessibility_action: { target: 'unique-observed-enabled-elementId', actions: [...ACCESSIBILITY_ACTIONS],
         requiresObservedAction: true, focusControlTypes: [...FOCUS_TYPES], requiresSupervisor: true, fallback: false },

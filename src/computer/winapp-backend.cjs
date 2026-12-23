@@ -115,6 +115,7 @@ function captureBounds(frame, root) {
 // R21: menus, tooltips and owned popups above the session window. The native list is checked
 // field by field; anything malformed makes the whole list unavailable rather than partly trusted.
 const RELATED_LIMIT = 16;
+const HOVER_REST_MS = 1200, HOVER_POLL_MS = 50;
 const RELATED_RELATIONS = new Set(['owned', 'thread-menu', 'same-thread-popup']);
 const RELATED_KINDS = new Set(['menu', 'tooltip', 'window', 'other']);
 function normalizeRelated(native, imagePrefix) {
@@ -432,6 +433,21 @@ class WinappBackend {
     const seen = new Set(menus(observation.relatedWindows).map(item => item.windowId));
     return seen.size > 0 && menus(await this.relatedWindows(window, signal)).some(item => seen.has(item.windowId));
   }
+  // Hover texts and hover menus come after a delay of the app's own. The rest ends once a popup opens
+  // that was not there when the cursor arrived, so the look that follows shows it; `ms` is the longest rest.
+  async hoverRest(window, ms, signal) {
+    const until = performance.now() + ms, rest = time => new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(time, until - performance.now()))));
+    // Apps reuse one tip window: its place and text count too.
+    const shown = async () => { const list = await this.relatedWindows(window, signal); return list.available === false ? null : new Set(list.windows.map(item => JSON.stringify([item.windowId, item.bounds, item.uia.name]))); };
+    const before = ms > HOVER_POLL_MS ? await shown() : null;
+    while (before && performance.now() < until) {
+      await rest(HOVER_POLL_MS);
+      const now = await shown();
+      if (!now) break;
+      if ([...now].some(popup => !before.has(popup))) return rest(HOVER_POLL_MS); // Its text is drawn a moment later.
+    }
+    return rest(ms);
+  }
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
   async assertNoOwnPopup(window, signal, points) {
@@ -648,7 +664,7 @@ class WinappBackend {
   async targeted(window, signal, observation, action) {
     const keys = action.type === 'type_text' || action.type === 'press_key';
     const elementId = keys ? observation.focused?.hasFocus ? observation.focused.elementId : undefined : action.elementId;
-    const points = action.type === 'activate' || action.type === 'drag' || (action.type === 'click' && !elementId) || (action.type === 'scroll' && action.placement === 'point');
+    const points = action.type === 'activate' || action.type === 'drag' || (['click', 'hover'].includes(action.type) && !elementId) || (action.type === 'scroll' && action.placement === 'point');
     if (!elementId && !points) return null;
     if (keys && action.expectedFocusElementId !== undefined && action.expectedFocusElementId !== elementId) return null;
     const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
@@ -947,10 +963,11 @@ class WinappBackend {
     if (this.inputRecoveryRequired) fail('input_recovery_required', 'Input is quarantined after incomplete mouse recovery. Check the owned input process and button state before restarting TRACE.', { outcome: 'not_dispatched', cause: this.inputRecoveryRequired });
     if (!object(observation) || !sameBounds(bounds(observation.bounds), bounds(observation.window?.bounds)) || observation.window.id !== window.id || observation.window.pid !== window.pid) fail('invalid_observation', 'Action requires an observation of this exact window.');
     action = parseAction(action);
-    const pointerClick = action.type === 'click' && ((action.button ?? 'left') !== 'left' || (action.count ?? 1) !== 1);
+    const pointerClick = action.type === 'click' && ((action.button ?? 'left') !== 'left' || (action.count ?? 1) !== 1 || action.modifiers !== undefined) || action.type === 'hover';
+    const gesture = [...(action.modifiers ?? []), action.button ?? 'left'].join('+');
     const pointWheel = action.type === 'scroll' && action.placement === 'point';
     if (action.type === 'accessibility_action' && !this.supervisor?.ready) fail('supervision_required', 'Named UIA actions require native supervision.', { outcome: 'not_dispatched' });
-    if ((pointerClick || pointWheel) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
+    if ((pointerClick || pointWheel || (action.type === 'drag' && gesture !== 'left')) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
     // The controller has just run the guard; the bounds receipt after this read re-proves identity.
     // Reinspect at the server-retained depth and scope so deeply or narrowly observed controls remain targetable.
     const fresh = await this.targeted(window, signal, observation, action) ?? await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true,
@@ -981,7 +998,7 @@ class WinappBackend {
         if (!activated.foreground) fail('foreground_not_target', 'Windows did not activate the selected window.');
         return { performed: true, type: action.type, engine: 'public-win32-dwm', version: 1, native: activated };
       }
-      case 'click':
+      case 'click': case 'hover':
         if (pointerClick) {
           let x = action.x, y = action.y;
           if (action.elementId) {
@@ -990,7 +1007,7 @@ class WinappBackend {
             if (!rect) fail('unsupported_action', 'An extended element click needs current physical bounds.');
             x = Math.floor(rect.x + rect.width / 2) - captured.x; y = Math.floor(rect.y + rect.height / 2) - captured.y;
           }
-          pointerArgs = [...point(x, y, captured).split(','), action.button ?? 'left', String(action.count ?? 1)];
+          pointerArgs = [...point(x, y, captured).split(','), ...(action.type === 'hover' ? ['none', '0'] : [gesture, String(action.count ?? 1)])];
           verb = 'click'; transport = 'supervised-public-win32'; break;
         }
         if (action.elementId) {
@@ -1024,7 +1041,7 @@ class WinappBackend {
       }
       case 'drag': verb = 'drag'; positional = [point(action.fromX, action.fromY, captured), point(action.toX, action.toY, captured)];
         hitPoints = [screen(action.fromX, action.fromY), screen(action.toX, action.toY)];
-        if (resident) { pointerArgs = positional.flatMap(item => item.split(',')); transport = 'supervised-public-win32'; } break;
+        if (resident) { pointerArgs = [...positional.flatMap(item => item.split(',')), ...(gesture === 'left' ? [] : [gesture])]; transport = 'supervised-public-win32'; } break;
       case 'scroll': {
         if (pointWheel) {
           pointerArgs = [...point(action.x, action.y, captured).split(','), String(action.deltaX), String(action.deltaY)];
@@ -1136,10 +1153,12 @@ class WinappBackend {
       throw error;
     }
     if (typedByBridge && (result.performed !== true || result.operation !== 'keys')) fail('invalid_native_response', 'Key receipt did not confirm the complete sequence.', { outcome: 'unknown' });
-    const expectedEvents = verb === 'drag' ? 23 : action.type === 'scroll' && !pointWheel ? 1 : pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1);
+    const keyEvents = 2 * (action.modifiers?.length ?? 0);
+    const expectedEvents = action.type === 'hover' ? 4 : verb === 'drag' ? 23 + keyEvents : action.type === 'scroll' && !pointWheel ? 1 : pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1) + keyEvents;
     if (pointerArgs && (result.performed !== true || result.operation !== verb || result.inputEvents !== expectedEvents)) {
       fail('invalid_native_response', 'Pointer receipt did not confirm the complete sequence.', { outcome: 'unknown' });
     }
+    if (action.type === 'hover') await this.hoverRest(window, action.ms ?? HOVER_REST_MS, signal);
     if (result.hwnd !== undefined && String(result.hwnd) !== window.id) fail('window_identity_changed', 'Native action receipt targets another window.', { outcome: 'unknown' });
     const textDelivery = action.type !== 'type_text' ? undefined
       : !checkText ? { status: 'not_checked', reason: 'control_characters' }
