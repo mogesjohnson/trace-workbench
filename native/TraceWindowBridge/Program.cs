@@ -15,7 +15,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
     // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "value", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "value", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -58,7 +58,7 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
             if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
@@ -76,6 +76,7 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "focus") { FocusedElement(args); return 0; }
             if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
             if (args.Length > 0 && args[0] == "value") { SetElementValue(args); return 0; }
+            if (args.Length > 0 && args[0] == "setfocus") { FocusElement(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
             if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
@@ -185,6 +186,19 @@ internal static partial class Program
         finally { CloseHandle(handle); }
     }
 
+    // Which window lies over the point and which part of the target it hides, as far as Windows tells.
+    // The same facts are in the window listing; without them the caller only knows that something is there.
+    private static string Cover(nint hit, Rect target)
+    {
+        var top = hit == 0 ? 0 : GetAncestor(hit, 2 /* GA_ROOT */);
+        if (top == 0 || GetWindowThreadProcessId(top, out var pid) == 0) return "";
+        var name = "unknown";
+        try { using var process = Process.GetProcessById((int)pid); name = process.ProcessName; } catch (Exception) { }
+        if (!GetWindowRect(top, out var rect)) return $" ({name}, window {top})";
+        int left = Math.Max(rect.Left, target.Left), up = Math.Max(rect.Top, target.Top);
+        return $" ({name}, window {top}, over x {left - target.Left}, y {up - target.Top}, width {Math.Min(rect.Right, target.Right) - left}, height {Math.Min(rect.Bottom, target.Bottom) - up} of the target)";
+    }
+
     private static object ReadIdentity(nint hwnd, uint pid)
     {
         Guard(hwnd, pid);
@@ -276,7 +290,7 @@ internal static partial class Program
             if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
             var hit = WindowFromPoint(new Point { X = x, Y = y });
-            if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", "Another window covers the requested point.");
+            if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", $"Another window covers the requested point{Cover(hit, rect)}. Move it, or use an action without the pointer: invoke, set_value, or accessibility_action focus and then keys.");
         }
         Ready();
         if (!SetCursorPos(x, y) || !GetCursorPos(out var cursor) || cursor.X != x || cursor.Y != y)

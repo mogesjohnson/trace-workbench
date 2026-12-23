@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { DEFAULT_INDICATOR, verifyIndicatorFiles } = require('./activity-indicator.cjs');
-const { parseAction, normalizeKey } = require('./action-contract.cjs');
+const { parseAction, normalizeKey, offersAction } = require('./action-contract.cjs');
 const { measure, count, providerRequest } = require('./observation-metrics.cjs');
 const pin = require('./winapp-pin.json');
 const ROOT = path.resolve(__dirname, '../..');
@@ -388,7 +388,7 @@ class WinappBackend {
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'value' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'setfocus' || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
       ? this.supervisor.run('bridge', args, { signal, timeoutMs: verb === 'keys' ? 15000 : 10000, mutating })
@@ -1016,12 +1016,11 @@ class WinappBackend {
       case 'invoke': verb = 'invoke'; positional = [choose(action.elementId)]; break;
       case 'accessibility_action': {
         const old = observation.elements.filter(item => item.id === action.elementId), current = fresh.elements.filter(item => item.id === action.elementId);
-        if (old.length !== 1 || current.length !== 1 || !Array.isArray(old[0].secondaryActions) || !old[0].secondaryActions.includes(action.action)
-          || !Array.isArray(current[0].secondaryActions) || !current[0].secondaryActions.includes(action.action) || old[0].automationId !== current[0].automationId
+        if (old.length !== 1 || current.length !== 1 || !offersAction(old[0], action.action) || !offersAction(current[0], action.action) || old[0].automationId !== current[0].automationId
           || old[0].className !== current[0].className) fail('stale_element', 'Named action or exact control binding changed. Observe again.');
         if (action.action === 'toggle' && old[0].toggleState !== current[0].toggleState) fail('stale_element', 'Toggle state changed since observation. Observe again.');
         positional = [choose(action.elementId)]; transport = 'exact-uia-pattern';
-        verb = 'invoke'; options = ['--action', action.action];
+        verb = action.action === 'focus' ? 'setfocus' : 'invoke'; options = ['--action', action.action];
         break;
       }
       case 'set_value': {
@@ -1085,12 +1084,14 @@ class WinappBackend {
     progress.primary = true;
     let result, invokedByBridge = false, typedByBridge = false;
     try {
-      const target = action.type === 'invoke' || action.type === 'set_value' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      const target = action.type === 'invoke' || action.type === 'set_value' || verb === 'setfocus' ? fresh.elements.find(element => element.id === action.elementId) : null;
       if (target && target.name.length <= 1024 && !target.name.includes('\0')) {
-        result = action.type === 'invoke' ? await this.served('invoke', window, signal, [target.id, target.controlType, target.name])
+        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name])
           : await this.served('value', window, signal, [target.id, target.controlType, target.name, action.value]);
         if (action.type === 'set_value' && result && (result.performed !== true || result.operation !== 'value')) fail('invalid_native_response', 'Value receipt did not confirm the write.', { outcome: 'unknown' });
       }
+      if (verb === 'setfocus' && !result) fail('unsupported_action', 'This control cannot take the focus through UI Automation. Click it instead.', { outcome: 'not_dispatched', refusedBeforeSend: true });
+      if (verb === 'setfocus' && (result.performed !== true || result.operation !== 'setfocus')) fail('invalid_native_response', 'Focus receipt did not confirm the request.', { outcome: 'unknown' });
       invokedByBridge = Boolean(result);
       if (keyArgs) { result = await this.served('keys', window, signal, keyArgs); typedByBridge = Boolean(result); }
       result ??= pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
@@ -1101,7 +1102,7 @@ class WinappBackend {
       if (verb === 'send-keys' && error.code === 'invalid_arguments' && /^Refusing to synthesize /.test(error.message)) {
         error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       }
-      if (pointerArgs && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
+      if ((pointerArgs || verb === 'setfocus') && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       throw error;
     }
     if (typedByBridge && (result.performed !== true || result.operation !== 'keys')) fail('invalid_native_response', 'Key receipt did not confirm the complete sequence.', { outcome: 'unknown' });
