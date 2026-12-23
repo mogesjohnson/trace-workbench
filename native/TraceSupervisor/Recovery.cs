@@ -43,6 +43,8 @@ internal sealed record RecoveryRecord(int Version, string SessionKey, ProcessIde
 internal static class RecoveryStore
 {
     private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true };
+    // The user of this process does not change; reading it lists every process on the PC.
+    private static readonly Lazy<string> ownUser = new(() => ProcessIdentity.Self().User);
     internal static string DirectoryPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TRACE", "computer-recovery");
     private static string RecordPath => Path.Combine(DirectoryPath, "pending.json");
 
@@ -61,7 +63,7 @@ internal static class RecoveryStore
                 text = System.Text.Encoding.UTF8.GetString(UserProtection.Unprotect(Convert.FromBase64String(protectedData.GetString()!)));
             var record = JsonSerializer.Deserialize<RecoveryRecord>(text, Options);
             if (record is null || record.Version != 1 || string.IsNullOrWhiteSpace(record.SessionKey)
-                || record.Supervisor.User != ProcessIdentity.Self().User || record.Keys is null || record.Unicode is null
+                || record.Supervisor.User != ownUser.Value || record.Keys is null || record.Unicode is null
                 || record.Keys.Any(key => key is < 1 or > 254 || key is 5 or 6)
                 || record.Unicode.Any(value => value is < 0 or > 65535)) throw new InvalidDataException();
             return record;

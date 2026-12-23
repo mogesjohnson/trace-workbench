@@ -1,6 +1,5 @@
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
 
 // Related transient windows of one guarded root: menus, tooltips and owned popups that sit above it.
 // Read-only: no input and no window messages. The list is context for the root's observation; it
@@ -132,10 +131,29 @@ internal static partial class Program
     {
         var remaining = deadline - Environment.TickCount64;
         if (remaining <= 0) return (null, null, "uia_budget_exhausted");
-        var read = Task.Run(() => { var element = AutomationElement.FromHandle(hwnd); return (element.Current.ControlType.ProgrammaticName, element.Current.Name); });
-        try { return read.Wait(TimeSpan.FromMilliseconds(remaining)) ? (read.Result.ProgrammaticName, read.Result.Name, null) : (null, null, "uia_timeout"); }
+        var read = Task.Run(() =>
+        {
+            var cache = UiaCache(ScopeElement | ScopeChild, UiaControlType, UiaName);
+            var element = Automation.ElementFromHandleBuildCache(hwnd, cache) ?? throw NotServed("The window has no UIA root.");
+            // WinUI and WPF put a tooltip or menu inside a host window whose own type says nothing
+            // ("PopupHost", Pane). Look through at most three single-child hosts for what it holds.
+            var inner = element;
+            for (var depth = 0; depth < 3 && Environment.TickCount64 < deadline && RelatedHost(inner.CachedControlType); depth++)
+            {
+                if (inner.GetCachedChildren() is not { Length: 1 } children) break;
+                inner = children.GetElement(0);
+                if (UiaTypeName(inner.CachedControlType) is "ControlType.ToolTip" or "ControlType.Menu") { element = inner; break; }
+                if (inner.BuildUpdatedCache(cache) is not { } updated) break;
+                inner = updated;
+            }
+            return (Type: UiaTypeName(element.CachedControlType), Name: element.CachedName);
+        });
+        try { return read.Wait(TimeSpan.FromMilliseconds(remaining)) ? (read.Result.Type, read.Result.Name, null) : (null, null, "uia_timeout"); }
         catch (AggregateException) { return (null, null, "uia_unavailable"); }
     }
+
+    private static bool RelatedHost(int type) => UiaTypeName(type) is "ControlType.Pane" or "ControlType.Window" or "ControlType.Custom" or "ControlType.Group";
+    private static string UiaTypeName(int type) => "ControlType." + (type >= 50000 && type - 50000 < ControlTypes.Length ? ControlTypes[type - 50000] : "Unknown");
 
     private static string RelatedKind(string className, string? controlType) => controlType switch
     {

@@ -35,6 +35,8 @@ Read [operation-and-recovery.md](references/operation-and-recovery.md) before na
 
 Start at `accessibilityDepth: 2`. When `accessibility.truncated` hides a needed control, try a known region with `rootElementId` at depth 2–3 before deepening the whole window. Use `interactiveOnly` for lean scoped reads of controls, documents and valued text. The action and its refresh reuse depth, scope and filter.
 
+When the next inputs are already certain from the current observation (several buttons, a click into a field and then its text), send them in one act: the first as `action`, the others in order as `then` (at most 15). Every step gets the checks of a single action and a fresh look. The first step that fails, or whose control, position, window or popups changed, ends the sequence; `sequence` says which steps ran. Never repeat the whole sequence after `partial` or `unknown`: continue from the state it reports. Do not put a step in `then` whose target appears only after an earlier step, such as an item of a menu that is still closed.
+
 Keep the default act `summary` when focus, target state and a bounded element diff can verify the effect. Request `returnObservation: "full"` when verification or the next action needs the complete scoped observation with its inherited image setting. If more image detail is needed, make a fresh full observation with the appropriate screenshot setting. Use `"none"` when only the outcome and fresh ID are needed and verification happens separately. Each result reports `_meta["trace/response"].responseBytes`. Request `metrics: true` for observation stage timings and byte counts.
 
 ## Continue from evidence

@@ -39,13 +39,12 @@ async function verifySupervisorFiles(binaryPath = DEFAULT_SUPERVISOR, root = ROO
 async function configuration() {
   const { DEFAULT_BINARY, DEFAULT_BRIDGE, verifyFiles, verifyBridgeFiles } = require('./winapp-backend.cjs');
   const { DEFAULT_INDICATOR, verifyIndicatorFiles } = require('./activity-indicator.cjs');
-  await verifyFiles(DEFAULT_BINARY);
-  await verifyBridgeFiles(DEFAULT_BRIDGE);
-  await verifyIndicatorFiles(DEFAULT_INDICATOR);
-  const providers = {};
-  for (const [name, location] of Object.entries({ winapp: DEFAULT_BINARY, bridge: DEFAULT_BRIDGE, indicator: DEFAULT_INDICATOR })) {
-    providers[name] = { path: location, sha256: digest(await fs.readFile(location)) };
-  }
+  // The digests that were just checked are the ones the owner pins; the owner hashes the files again itself.
+  const [winapp, bridge] = await Promise.all([verifyFiles(DEFAULT_BINARY), verifyBridgeFiles(DEFAULT_BRIDGE), verifyIndicatorFiles(DEFAULT_INDICATOR)]);
+  const providers = {
+    winapp: { path: DEFAULT_BINARY, sha256: winapp[path.basename(DEFAULT_BINARY)] },
+    bridge: { path: DEFAULT_BRIDGE, sha256: bridge[path.basename(DEFAULT_BRIDGE)] },
+    indicator: { path: DEFAULT_INDICATOR, sha256: digest(await fs.readFile(DEFAULT_INDICATOR)) } };
   return { providers, allowControlled: false };
 }
 
@@ -74,8 +73,14 @@ class NativeSupervisor {
     this.signal = this.abort.signal;
   }
 
+  // This process keeps its creation time, so it is asked once.
   async identity() {
     if (this.parentIdentity) return this.parentIdentity();
+    return this.ownIdentity ??= this.readIdentity().catch(error => { this.ownIdentity = undefined; throw error; });
+  }
+  // Called after windows were listed, so opening one does not wait for this process start.
+  warm() { if (!this.parentIdentity) this.identity().catch(() => {}); }
+  async readIdentity() {
     const result = await execFileAsync(this.binaryPath, ['identity', String(process.pid)], { windowsHide: true, timeout: 5000, maxBuffer: 4096 });
     const parsed = JSON.parse(result.stdout.trim());
     if (parsed.pid !== process.pid || !/^\d+$/.test(parsed.processCreationTime)) throw failure('supervisor_identity', 'Native parent identity could not be established.');
@@ -92,8 +97,11 @@ class NativeSupervisor {
   async acquire(sessionId) {
     if (this.child) throw failure('desktop_busy', 'This controller already owns a desktop session.');
     await this.verify(this.binaryPath);
-    const config = await this.configure();
-    const created = await this.identity();
+    // The provider files are hashed while the owner starts; it receives nothing before they are proven.
+    let refused;
+    const config = Promise.resolve(this.configure()).catch(error => { refused = error; });
+    const created = await this.identity().catch(async error => { await config; throw refused ?? error; });
+    if (refused) throw refused;
     this.abort = new AbortController(); this.signal = this.abort.signal;
     this.lastStop = null;
     this.stopping = false;
@@ -167,7 +175,9 @@ class NativeSupervisor {
     try {
       await Promise.race([hello, new Promise((_, reject) => { timer = setTimeout(() => reject(failure('supervisor_timeout', 'Native supervisor did not start within five seconds.')), 5000); })]);
       clearTimeout(timer);
-      const result = await this.request('configure', config, { deadlineMs: 10000 });
+      const providers = await config;
+      if (refused) throw refused;
+      const result = await this.request('configure', providers, { deadlineMs: 10000 });
       if (result.ready !== true || result.version !== 1 || !Number.isInteger(result.monitors) || result.monitors < 1) throw failure('supervisor_protocol', 'Native owner did not verify session readiness.');
       this.ready = true; this.owner = sessionId; this.readiness = result;
     } catch (error) {

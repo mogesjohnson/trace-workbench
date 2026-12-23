@@ -24,7 +24,7 @@ function nativeDouble({ ready = true, eofExit = true, killExit = true, reply } =
       calls.push({ binary, args, options });
       if (ready) setImmediate(() => child.stdout.write(JSON.stringify(reply ?? { version: 1, ready: true, pid: child.pid, monitors: 2 }) + '\n'));
       return child;
-    }, startupMs: 30, stopMs: 15,
+    }, startupMs: ready ? 5000 : 30, stopMs: killExit ? 250 : 15, // short only where the limit itself is tested
   });
   return { marker, child, calls };
 }

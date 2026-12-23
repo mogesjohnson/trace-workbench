@@ -1,12 +1,15 @@
 # Bounded native document reader — item 14 foundation
 
-The internal bridge adds a read-only managed UIA TextPattern reader. A public
-opt-in observation integration is separate. The Windows Desktop framework
-supplies UIAutomationClient; no package or engine upgrade is added.
+The internal bridge adds a read-only UIA TextPattern reader. A public opt-in
+observation integration is separate. It reads through the same UI Automation COM
+client as the bridge's tree (provenance `public-uia-textpattern`). Until December
+2026 it used .NET's managed client; no package or engine upgrade is added.
 
 An observed nonempty AutomationId, type, class and exact physical bounds must
-match exactly one control in the selected HWND/PID. Search is bounded to 10000
-nodes/depth 32; ambiguity, stale identity or overflow rejects. Runtime identity
+match exactly one control in the selected HWND/PID. In a Store app the control may
+belong to the app's own process, but only inside the frame window's CoreWindow.
+UI Automation searches by AutomationId and type; ambiguity or stale identity
+rejects. Runtime identity
 and metadata are checked again after reading. This is not an atomic app snapshot.
 
 Password or unknown password status returns unavailable without reading text.

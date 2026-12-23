@@ -4,7 +4,7 @@ const { McpServer } = require("@modelcontextprotocol/server");
 const { StdioServerTransport } = require("@modelcontextprotocol/server/stdio");
 const { z } = require("zod");
 const { version } = require("../../package.json");
-const { safeError } = require("./controller.cjs");
+const { safeError, SEQUENCE_LIMIT } = require("./controller.cjs");
 const { LIMITS, KEY_PATTERN, ACCESSIBILITY_ACTIONS, parseAction } = require("./action-contract.cjs");
 const { performance } = require("node:perf_hooks");
 
@@ -106,7 +106,7 @@ function createComputerServer({ controller, onError = () => {} } = {}) {
   for (const method of ["doctor", "listWindows", "openSession", "observe", "act", "closeSession", "close"]) {
     if (typeof controller?.[method] !== "function") throw new TypeError(`Computer controller requires ${method}()`);
   }
-  const server = new McpServer({ name: "trace-computer", version }, { maxToolInputElements: 64 });
+  const server = new McpServer({ name: "trace-computer", version }, { maxToolInputElements: 160 });
   let closePromise;
   const closeController = () => {
     closePromise ??= Promise.resolve().then(() => controller.close());
@@ -131,7 +131,7 @@ function createComputerServer({ controller, onError = () => {} } = {}) {
         if (signal.aborted) throw Object.assign(new Error("Computer request cancelled"), { code: "CANCELLED" });
         // JSON Schema maxLength counts Unicode code points; enforce the runtime's
         // UTF-16 unit limit before crossing the controller boundary as well.
-        if (method === "act") args = { ...args, action: parseAction(args.action) };
+        if (method === "act") args = { ...args, action: parseAction(args.action), ...(args.then ? { then: args.then.map(parseAction) } : {}) };
         // listWindows takes its filters with the call options.
         const result = method === "doctor" ? await controller.doctor({ ...args, signal })
           : method === "listWindows" ? await controller.listWindows({ ...args, signal })
@@ -173,6 +173,7 @@ function createComputerServer({ controller, onError = () => {} } = {}) {
         { message: 'Screenshot mode has no accessibility tree to scope.', path: ['rootElementId'] }), "observe", sessionMutation);
   register("trace_computer_act", "Perform one action grounded in the latest observation. TRACE always re-observes afterwards and returns the next observationId, which authorizes one further action. returnObservation: summary (default) returns focus, target state and a bounded element diff without an image; full returns the complete observation (with the image setting of the consumed observation); none returns only the outcome and observationId. Observe again when the summary is not enough. scopeLost: true means the scope root disappeared and the refresh covered the whole window. target_closed_after_dispatch means the input was sent and the window then closed (expected after Save, Close or OK); with returnedToOwner true the session is back on the owner window with a fresh observationId. Coordinates are window-relative. not_dispatched means the requested input was never sent; unknown means it may have been. Observe before deciding what to do next; do not retry blindly.",
     z.strictObject({ sessionId: id, observationId: id, action: actionSchema,
+      then: z.array(actionSchema).min(1).max(SEQUENCE_LIMIT).optional().describe('Further actions to run right after action, in order, all aimed at things in the same observation. Each is checked like a single action; the first that fails or finds its target changed stops the rest, and sequence says which ran.'),
       returnObservation: z.enum(['full', 'summary', 'none']).optional().describe('full, summary (default) or none.') }), "act",
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
   if (typeof controller.launch === "function") register("trace_computer_launch", "Start an application without a shell and return its new windows in the list_windows form; open_session accepts their IDs directly. app is an App Paths name (such as notepad; .exe optional), settings or a packaged AUMID (PackageFamilyName!AppId), or an allowlisted Settings page: ms-settings:display, sound, notifications, power, storage, about, bluetooth, network-status, personalization, dateandtime or windowsupdate. Other URIs and paths are unsupported. Close any open session first. handedOff: true means another process owns the new windows (single-instance apps; packaged apps hosted by ApplicationFrameHost); they are still new and run the requested app. A packaged app that is already open returns code already_running and is not touched. An unknown outcome is never relaunched automatically.",
