@@ -104,3 +104,21 @@ Calculator, one PC, caller-side times of the controller, 5 rounds, old and new b
 A bridge call costs about 4 ms instead of 66 ms. What is left is `winapp`: inspect about 119 ms (2 per observe, 3 per act), screenshot 261 ms, invoke 93 ms, get-focused 58 ms. Checked live: cancel, a killed helper, a closed window, no helper left after close, no recovery pending. The physical stop keys were not pressed on this build. In one run of the old build a refresh ended with `frame_bounds_unavailable`; cause unknown, not seen again.
 
 The suite reports 20 failures when TEMP is a short 8.3 path, because real-path checks see a redirected folder. With the long path in TEMP and TMP: 833 pass, 0 fail, 7 not run.
+
+## Resident UI Automation, 22 December 2026
+
+While a native session is ready, the resident bridge also reads the control tree, the root bounds, the focused element and the window picture, and performs `invoke` (`native/TraceWindowBridge/Uia.cs`; verbs `tree`, `root`, `focus`, `capture`, `invoke`). A tree is one cached UI Automation request instead of several calls per element. Ids follow the pinned engine's rule, because its click, value and scroll commands resolve the same ids. When the bridge refuses before any effect (`uia_not_served`, `capture_blank`, `capture_failed`), the engine is asked as before; every other failure ends the step. Scoped reads, ancestor chains, clicks, keys, values and named accessibility actions still use the engine.
+
+Calculator, one PC, 7 rounds, caller-side times of the controller. The two older columns are the sections above, measured with 5 rounds earlier the same evening:
+
+| Step | One process per call | Resident bridge | Resident UI Automation (range) |
+| --- | --- | --- | --- |
+| act `invoke`, summary | 1143 ms | 515 ms | 108 ms (107 to 125) |
+| observe, full image | 932 ms | 540 ms | 59 ms (55 to 107) |
+| observe, no image | 607 ms | 277 ms | 41 ms (39 to 186) |
+
+Compared with the engine on open windows, depth 8 and 32: Calculator 54 nodes, Settings 8, Windows Terminal 23, Notepad 76 equal in 16 fields per node. File Explorer (209 and 146 nodes) differed in the expand state of 2 or 3 tree items on the first read of a new window and was equal on the next; a change in the window between the two reads is the likely cause, not proven. Pictures have the same size and content; only the 1 to 2 pixel window frame differs. All 7 timed presses reached Calculator exactly once.
+
+`invoke` differs from the engine in two ways: it uses only the first pattern the element offers and tries no other after a failure (`invoke_failed`, outcome unknown), and it does not take the engine's own cross-process desktop turn. Not checked on this build: the physical stop keys, and a helper killed during an invoke.
+
+With the display off, Windows suspends Store applications and no window is in front; Calculator then shows only its title bar, and sessions stop with `foreground_unavailable`.

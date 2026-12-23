@@ -40,7 +40,10 @@ function duplicateGroup(element, keptParent) {
   return element.type === 'Group' && keptParent?.type === 'Group' && typeof element.name === 'string' && element.name !== ''
     && element.name === keptParent.name && ['expanded', 'collapsed'].includes(element.expandState) && element.expandState === keptParent.expandState;
 }
-const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+
+// Bridge answers given before any effect, for which the pinned engine is asked instead.
+const ENGINE_FALLBACK = new Set(['uia_not_served', 'capture_blank', 'capture_failed']);
 
 class BackendError extends Error {
   constructor(code, message, details = {}) {
@@ -365,7 +368,7 @@ class WinappBackend {
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
       ? this.supervisor.run('bridge', args, { signal, timeoutMs: 10000, mutating })
@@ -373,6 +376,16 @@ class WinappBackend {
     const parsed = parseJson(result.stdout, result.stderr, result.exitCode);
     if (!standalone && (parsed.hwnd !== window.id || parsed.pid !== window.pid)) fail('window_identity_changed', 'Window bridge returned a different HWND/PID.');
     return parsed;
+  }
+  // A verb the resident bridge answers for the pinned engine, or null when the engine has to be asked:
+  // without a ready native session, or when the bridge refused before any effect.
+  async served(verb, window, signal, parameters = []) {
+    if (!this.supervisor?.ready) return null;
+    try { return await this.bridge(verb, window, signal, parameters); }
+    catch (error) {
+      if (!signal?.aborted && error instanceof BackendError && ENGINE_FALLBACK.has(error.code)) return null;
+      throw error;
+    }
   }
   // Context only: a failed or malformed read leaves the observation intact and says why the list
   // is missing. Cancellation still propagates.
@@ -519,7 +532,8 @@ class WinappBackend {
   async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false } = {}) {
     const scoped = rootElementId !== undefined;
     const read = async (args, missing) => {
-      const result = await this.command('inspect', ['-w', id(window.id), ...args], signal);
+      const result = (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
+        ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
       return entry;
@@ -646,7 +660,7 @@ class WinappBackend {
   // With `state`, an unresolved focus outside the inspected depth is completed with its ancestor
   // chain and bound again. The unique-binding rule is unchanged.
   async focused(window, signal, elements, state) {
-    const result = await this.command('get-focused', ['-w', window.id], signal);
+    const result = await this.served('focus', window, signal) ?? await this.command('get-focused', ['-w', window.id], signal);
     if (typeof result.hasFocus !== 'boolean') fail('invalid_native_response', 'Invalid focused-element envelope.');
     if (!result.hasFocus) return { available: true, hasFocus: false, provenance: 'winapp-get-focused' };
     const native = result.element ?? {};
@@ -801,7 +815,11 @@ class WinappBackend {
     // frame. A PrintWindow fallback with different bounds is rejected by the exact dimension check.
     let size;
     if (includeScreenshot) {
-      const shoot = () => measure('capture', () => this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal));
+      const shoot = () => measure('capture', async () => {
+        const served = await this.served('capture', window, signal, [screenshotPath]);
+        if (served) { count('captureRequests'); return { ...served, processId: served.pid }; }
+        return this.command('screenshot', ['-w', window.id, '--output', screenshotPath, '--', state.rootSelector], signal);
+      });
       let screenshot;
       // winapp's GetDIBits fails now and then on a window that captures fine a moment later. A read-only
       // capture is repeated once; the checks around it still bracket the picture that is used.
@@ -822,7 +840,7 @@ class WinappBackend {
     const documentRead = documentElementId === undefined ? undefined
       : await measure('document', () => this.readDocument(window, signal, state.elements, documentElementId));
     const current = await measure('identity', () => this.identity(window, signal));
-    const after = await measure('uia', () => this.inspect(window, signal, 1));
+    const after = await measure('uia', async () => await this.served('root', window, signal) ?? this.inspect(window, signal, 1));
     const afterGeometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     if (!sameBounds(state.bounds, after.bounds) || !sameBounds(bounds(geometry.frameBounds), bounds(afterGeometry.frameBounds)) || !sameBounds(bounds(geometry.windowBounds), bounds(afterGeometry.windowBounds))) fail('window_moved', 'Window moved during observation; request a fresh observation.');
     let focused;
@@ -998,9 +1016,12 @@ class WinappBackend {
       }
     }
     progress.primary = true;
-    let result;
+    let result, invokedByBridge = false;
     try {
-      result = pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
+      const target = action.type === 'invoke' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      if (target && target.name.length <= 1024 && !target.name.includes('\0')) result = await this.served('invoke', window, signal, [target.id, target.controlType, target.name]);
+      invokedByBridge = Boolean(result);
+      result ??= pointerArgs ? await this.bridge(verb, window, signal, pointerArgs)
         : await this.command(verb, ['-w', window.id, ...options, '--', ...positional], signal);
     } catch (error) {
       // winapp 0.7.1 refuses system-reserved combos (alt+f4, win+<key>, ctrl+alt+del) during
@@ -1021,7 +1042,7 @@ class WinappBackend {
       : await this.textDelivery(window, signal, fresh.elements, typedTarget, textBefore, action.text);
     // A shortfall (status missing) is returned, not thrown: the controller still refreshes the
     // observation, then reports the act as unknown with text_not_delivered.
-    return { performed: true, type: action.type, engine: pointerArgs ? 'public-win32-sendinput' : 'winapp', version: pointerArgs ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
+    return { performed: true, type: action.type, engine: pointerArgs ? 'public-win32-sendinput' : invokedByBridge ? 'public-uia' : 'winapp', version: pointerArgs || invokedByBridge ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
       ...(textDelivery ? { textDelivery } : {}) };
   }
   // The focused control's text, or undefined when it cannot be read exactly (no TextPattern, a

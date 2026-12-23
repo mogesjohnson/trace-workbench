@@ -16,7 +16,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Only read verbs and activation are served, each with the guards of a single run. Pointer input,
     // release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -47,10 +47,10 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
+            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
             if (args.Length == 1 && args[0] == "apps") { InstalledApplications(); return 0; }
             if (args.Length > 0 && args[0] == "process") { ReadProcess(args); return 0; }
             if (args.Length > 0 && args[0] == "packaged") { ResolvePackage(args); return 0; }
@@ -59,6 +59,10 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "capture") { CaptureWindow(args); return 0; }
             if (args.Length > 0 && args[0] == "related") { RelatedWindows(args); return 0; }
             if (args.Length > 0 && args[0] == "hit") { HitTest(args); return 0; }
+            if (args.Length > 0 && args[0] == "tree") { InspectTree(args); return 0; }
+            if (args.Length > 0 && args[0] == "root") { InspectRoot(args); return 0; }
+            if (args.Length > 0 && args[0] == "focus") { FocusedElement(args); return 0; }
+            if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel") { Pointer(args); return 0; }
             if (args.Length == 1 && args[0] == "release-left")

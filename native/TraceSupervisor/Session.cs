@@ -241,7 +241,7 @@ internal sealed class SupervisorSession : IDisposable
     // request still passes the file check, the cancellation gate, the deadline and, for activation, the
     // durable intent record. Only operations that declare no held input come here; a request that is
     // stopped or late ends the resident with its job, and the next one starts a new one.
-    private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit"];
+    private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke"];
     private OperationProcess? resident;
 
     private bool EndResident(bool kill)
@@ -574,6 +574,8 @@ internal static class SupervisorSelfTest
         Require(InputDeclaration.For("bridge", ["identities"], [], false).Keys.Length == 0);
         Require(InputDeclaration.For("bridge", ["related", "1", "2"], [], false).Keys.Length == 0);
         Require(InputDeclaration.For("bridge", ["hit", "1", "2", "3", "4"], [], false).Keys.Length == 0);
+        foreach (var verb in new[] { "tree", "root", "focus" }) Require(InputDeclaration.For("bridge", [verb, "1", "2"], [], false).Keys.Length == 0);
+        Require(InputDeclaration.For("bridge", ["invoke", "1", "2", "id", "Button", "One"], [], true).Keys.Length == 0);
         foreach (var pair in new[] { ("left", 1), ("right", 2), ("middle", 4) })
         {
             var declaration = InputDeclaration.For("bridge", ["click", "1", "2", "30", "40", pair.Item1, "1"], [], true);
