@@ -182,7 +182,7 @@ function sequenceChange(action, before, fresh, last, cover) {
     const was = (before.elements ?? []).filter(item => item.id === action.elementId), now = (fresh.elements ?? []).filter(item => item.id === action.elementId);
     if (was.length !== 1 || now.length !== 1 || !same(was[0], now[0])) return stop('sequence_element_changed', 'The control for the next step is gone, renamed or no longer unique.');
   }
-  const points = action.type === 'drag' ? [[action.fromX, action.fromY], [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
+  const points = action.type === 'drag' ? [[action.fromX, action.fromY], ...(action.path ?? []).map(({ x, y }) => [x, y]), [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
   if (points.length) {
     if (!sameRect(before.bounds, fresh.bounds)) return stop('sequence_window_moved', 'The window moved or changed size, so the position no longer fits.');
     for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
@@ -203,7 +203,7 @@ function sequenceChange(action, before, fresh, last, cover) {
 }
 // Where a step puts the pointer, in window-local pixels: its positions, or the middle of the control it clicks.
 function sequencePoints(action, observation) {
-  if (action.type === 'drag') return [[action.fromX, action.fromY], [action.toX, action.toY]];
+  if (action.type === 'drag') return [[action.fromX, action.fromY], ...(action.path ?? []).map(({ x, y }) => [x, y]), [action.toX, action.toY]];
   if (action.x !== undefined) return [[action.x, action.y]];
   const box = action.type === 'click' || action.type === 'hover' ? observation?.elements?.find(item => item.id === action.elementId)?.bounds : null;
   return box ? [[Math.round(box.x + box.width / 2) - observation.bounds.x, Math.round(box.y + box.height / 2) - observation.bounds.y]] : [];

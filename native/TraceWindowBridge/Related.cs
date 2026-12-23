@@ -85,14 +85,14 @@ internal static partial class Program
         });
     }
 
-    // Usage: hit <HWND> <PID> <x> <y> [<x> <y>]... (1-4 physical screen points). Read-only: for each
+    // Usage: hit <HWND> <PID> <x> <y> [<x> <y>]... (1-32 physical screen points: a drag along a path sends all of its points). Read-only: for each
     // point, the top-level window WindowFromPoint resolves to, and whether it is one of the root's
     // own popups (owner chain or the root's UI thread). Pointer input through winapp is refused when
     // such a popup covers its point, because the click would land in the popup.
     private static void HitTest(string[] args)
     {
-        if (args.Length is < 5 or > 11 || args.Length % 2 == 0 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0)
-            throw new BridgeException("invalid_arguments", "Usage: hit <HWND> <PID> <x> <y> [<x> <y>]... with one to four points.");
+        if (args.Length is < 5 or > 67 || args.Length % 2 == 0 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0)
+            throw new BridgeException("invalid_arguments", "Usage: hit <HWND> <PID> <x> <y> [<x> <y>]... with one to 32 points.");
         var points = new List<(int X, int Y)>();
         for (var i = 3; i < args.Length; i += 2)
         {

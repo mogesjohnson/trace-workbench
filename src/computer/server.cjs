@@ -40,9 +40,12 @@ const actionSchema = z.union([
   z.strictObject({
     type: z.literal("drag"), fromX: coordinate, fromY: coordinate,
     toX: coordinate, toY: coordinate, button: clickOptions.button, modifiers: clickOptions.modifiers,
+    path: z.array(z.strictObject({ x: coordinate, y: coordinate })).min(1).max(LIMITS.pathPoints).optional().describe('Points to pass between start and end, in order.'),
   }),
+  z.strictObject({ type: z.literal('select_text'), elementId, text: z.string().min(1).max(LIMITS.findText).regex(/^[^\0]*$/),
+    occurrence: z.number().int().min(1).max(LIMITS.occurrence).optional().describe('Which match, from 1; needed when the text occurs more than once.') }),
   z.strictObject({ type: z.literal("invoke"), elementId }),
-  z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS).describe('expand|collapse|toggle as listed in secondaryActions; focus for any enabled Edit, Document or ComboBox, without the pointer.') }),
+  z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS).describe('expand|collapse|toggle as listed in secondaryActions; focus for any enabled Edit, Document or ComboBox; select for a ListItem, TabItem, TreeItem, DataItem or RadioButton (does not open it); scroll_into_view for any control that offers it. None uses the pointer.') }),
   z.strictObject({ type: z.literal("set_value"), elementId, value: z.string().max(LIMITS.text).regex(/^[^\0]*$/).describe('0–8192 UTF-16 code units without NUL; empty clears the value.') }),
 ]);
 

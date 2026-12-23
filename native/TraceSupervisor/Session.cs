@@ -260,7 +260,7 @@ internal sealed class SupervisorSession : IDisposable
     // request still passes the file check, the cancellation gate, the deadline and, for activation, the
     // durable intent record. Only operations that declare no held input come here; a request that is
     // stopped or late ends the resident with its job, and the next one starts a new one.
-    private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "value", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ResidentVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "value", "click", "wheel", "drag", "keys"];
     private OperationProcess? resident;
 
     // Starts the window bridge while the activity marker starts, so the first read does not wait for it.

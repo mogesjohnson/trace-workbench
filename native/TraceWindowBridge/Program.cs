@@ -15,7 +15,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
     // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "value", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "value", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -58,7 +58,7 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
             if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
@@ -77,6 +77,8 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "invoke") { InvokeElement(args); return 0; }
             if (args.Length > 0 && args[0] == "value") { SetElementValue(args); return 0; }
             if (args.Length > 0 && args[0] == "setfocus") { FocusElement(args); return 0; }
+            if (args.Length > 0 && args[0] is "select" or "reveal") { SelectOrReveal(args); return 0; }
+            if (args.Length > 0 && args[0] == "selecttext") { SelectText(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
             if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
@@ -282,7 +284,7 @@ internal static partial class Program
     }
     private static void Pointer(string[] args)
     {
-        if ((args.Length != 7 && !(args.Length == 8 && args[0] == "drag")) || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
+        if ((args.Length != 7 && !(args.Length is 8 or 9 && args[0] == "drag")) || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
             || !int.TryParse(args[3], out var x) || !int.TryParse(args[4], out var y))
             throw new BridgeException("invalid_arguments", "Pointer operation requires HWND PID physicalX physicalY and two bounded gesture arguments.");
         var drag = args[0] == "drag";
@@ -290,7 +292,8 @@ internal static partial class Program
         if (drag && (!int.TryParse(args[5], out toX) || !int.TryParse(args[6], out toY)))
             throw new BridgeException("invalid_arguments", "Drag requires physical end coordinates.");
         var inputs = drag ? [] : PointerInputs(args[0], args[5], args[6]);
-        var (button, modifiers) = Gesture(args.Length == 8 ? args[7] : "left");
+        var (button, modifiers) = Gesture(args.Length >= 8 ? args[7] : "left");
+        var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()
@@ -301,6 +304,8 @@ internal static partial class Program
                 throw new BridgeException("invalid_coordinates", "Pointer must remain inside the exact target window.");
             if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
+            if (path.Any(point => point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom))
+                throw new BridgeException("invalid_coordinates", "Every drag point must be inside the exact target window.");
             var hit = WindowFromPoint(new Point { X = x, Y = y });
             if (hit == 0 || GetAncestor(hit, 2 /* GA_ROOT */) != hwnd) throw new BridgeException("target_occluded", $"Another window covers the requested point{Cover(hit, rect)}. Move it, or use an action without the pointer: invoke, set_value, or accessibility_action focus and then keys.");
         }
@@ -308,7 +313,7 @@ internal static partial class Program
         if (!SetCursorPos(x, y) || !GetCursorPos(out var cursor) || cursor.X != x || cursor.Y != y)
             throw new BridgeException("pointer_not_positioned", "Windows did not position the cursor at the requested physical point.");
         Ready();
-        if (drag) { Drag(hwnd, pid, x, y, toX, toY, button, modifiers); return; }
+        if (drag) { Drag(hwnd, pid, x, y, [.. path, new Point { X = toX, Y = toY }], button, modifiers); return; }
         if (inputs.Length == 0) { Hover(raw, pid, x, y); return; }
         // One insertion batches both axes or the complete native down/up double-click sequence.
         // Partial insertion is uncertain; the supervising owner balances the declared button after exit.
@@ -339,8 +344,17 @@ internal static partial class Program
     }
     // The pinned engine's gesture, press, 20 moves and release, with shorter rests: 25 ms before and after
     // the press, 5 ms between moves, 40 ms over the end. Windows' timer runs at 15.6 ms unless asked for 1.
-    private static void Drag(nint hwnd, uint pid, int x, int y, int toX, int toY, uint button, int[] modifiers)
+    // "x,y;x,y": 1 to 32 physical points between the start and the end of a drag.
+    private static Point[] PathPoints(string value)
     {
+        var points = value.Split(';').Select(item => item.Split(',')).Select(pair => pair.Length == 2 && int.TryParse(pair[0], out var x) && int.TryParse(pair[1], out var y)
+            ? new Point { X = x, Y = y } : throw new BridgeException("invalid_arguments", "Drag path points must be physical x,y pairs.")).ToArray();
+        return points.Length <= 32 ? points : throw new BridgeException("invalid_arguments", "A drag path holds at most 32 points.");
+    }
+    // A straight drag moves in 20 steps; a path shares them out, with at least 4 for each leg.
+    private static void Drag(nint hwnd, uint pid, int x, int y, Point[] stops, uint button, int[] modifiers)
+    {
+        var steps = Math.Max(4, (20 + stops.Length - 1) / stops.Length);
         void Hold(uint flags)
         {
             if (modifiers.Length == 0) return;
@@ -360,15 +374,19 @@ internal static partial class Program
             Hold(0);
             Mouse(button);
             Thread.Sleep(25);
-            for (var i = 1; i <= 20; i++)
+            foreach (var stop in stops)
             {
-                Move(x + (int)Math.Round((toX - x) * (i / 20.0)), y + (int)Math.Round((toY - y) * (i / 20.0)));
-                Thread.Sleep(5);
+                for (var i = 1; i <= steps; i++)
+                {
+                    Move(x + (int)Math.Round((stop.X - x) * (i / (double)steps)), y + (int)Math.Round((stop.Y - y) * (i / (double)steps)));
+                    Thread.Sleep(5);
+                }
+                (x, y) = (stop.X, stop.Y);
             }
             Thread.Sleep(40);
         }
         finally { try { Mouse(button << 1); } finally { Hold(2); TimeEndPeriod(1); } }
-        Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 23 + 2 * modifiers.Length, method = "public-win32-sendinput" });
+        Write(new { hwnd = hwnd.ToString(), pid, performed = true, operation = "drag", inputEvents = 3 + steps * stops.Length + 2 * modifiers.Length, method = "public-win32-sendinput" });
     }
 
     private static readonly Dictionary<string, int> NamedKeys = new()

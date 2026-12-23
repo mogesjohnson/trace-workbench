@@ -1,7 +1,7 @@
 'use strict';
 
 // Effective TRACE limits for the pinned provider, not every operation its CLI accepts.
-const LIMITS = Object.freeze({ text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120, hoverMs: 2000 });
+const LIMITS = Object.freeze({ text: 8192, elementId: 512, key: 100, wheel: 2400, wheelStep: 120, hoverMs: 2000, pathPoints: 30, findText: 1024, occurrence: 100 });
 const KEY_NAMES = ['ENTER', 'RETURN', 'TAB', 'ESC', 'ESCAPE', 'BACKSPACE', 'DELETE', 'HOME', 'END', 'PAGEUP', 'PAGEDOWN', 'LEFT', 'RIGHT', 'UP', 'DOWN', 'SPACE'];
 const MODIFIERS = ['CTRL', 'CONTROL', 'ALT', 'SHIFT'];
 const alternatives = words => words.map(word => word.replace(/[A-Z]/g, letter => `[${letter}${letter.toLowerCase()}]`)).join('|');
@@ -14,17 +14,21 @@ const KEY_ALIASES = Object.freeze({ INSERT: 'insert', SEMICOLON: 'vk=0xba', EQUA
   NUMPAD_ADD: 'vk=0x6b', NUMPAD_SUBTRACT: 'vk=0x6d', NUMPAD_MULTIPLY: 'vk=0x6a', NUMPAD_DECIMAL: 'vk=0x6e',
   ...Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`NUMPAD${n}`, `vk=0x${(0x60 + n).toString(16)}`])) });
 const KEY_PATTERN = keyPattern([...KEY_NAMES, ...Object.keys(KEY_ALIASES)], '1[0-6]');
-const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle', 'focus']);
+const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle', 'focus', 'select', 'scroll_into_view']);
 // Text fields take `focus`; it is not listed per element, to keep observations small.
 const FOCUS_TYPES = new Set(['Edit', 'Document', 'ComboBox']);
-const offersAction = (element, name) => name === 'focus' ? element.enabled !== false && FOCUS_TYPES.has(element.controlType)
+// Not listed per element either: the control itself refuses, before any effect, when it cannot do it.
+const SELECT_TYPES = new Set(['ListItem', 'TabItem', 'TreeItem', 'DataItem', 'RadioButton']), SELECT_TEXT_TYPES = new Set(['Edit', 'Document', 'Text', 'ComboBox']);
+const offersAction = (element, name) => name === 'select' ? element.enabled !== false && SELECT_TYPES.has(element.controlType)
+  : name === 'scroll_into_view' ? element.enabled !== false
+  : name === 'focus' ? element.enabled !== false && FOCUS_TYPES.has(element.controlType)
   : Array.isArray(element.secondaryActions) && element.secondaryActions.includes(name);
 const BUTTONS = Object.freeze(['left', 'right', 'middle']), POINTER_MODIFIERS = Object.freeze(['ctrl', 'shift', 'alt']);
 const FIELDS = {
   activate: [], click: ['x', 'y', 'elementId', 'button', 'count', 'modifiers'], hover: ['x', 'y', 'elementId', 'ms'], type_text: ['text', 'expectedFocusElementId'], press_key: ['key'],
-  scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY', 'button', 'modifiers'],
+  scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY', 'button', 'modifiers', 'path'],
   invoke: ['elementId'], set_value: ['elementId', 'value'],
-  accessibility_action: ['elementId', 'action'],
+  accessibility_action: ['elementId', 'action'], select_text: ['elementId', 'text', 'occurrence'],
 };
 const reject = (code, message) => { throw Object.assign(new Error(message), { code, details: { outcome: 'not_dispatched' } }); };
 function normalizeKey(key) {
@@ -82,7 +86,17 @@ function parseAction(action) {
       }
       if (action.deltaX !== 0 || !action.deltaY || action.deltaY % LIMITS.wheelStep) reject('unsupported_action', 'Use vertical 120-unit wheel notches, positive down; horizontal scroll is unavailable.');
       break;
-    case 'drag': gesture(); point('fromX', 'fromY'); point('toX', 'toY'); break;
+    case 'drag': gesture(); point('fromX', 'fromY'); point('toX', 'toY');
+      if (action.path !== undefined) {
+        if (!Array.isArray(action.path) || !action.path.length || action.path.length > LIMITS.pathPoints
+          || action.path.some(item => !item || typeof item !== 'object' || Object.keys(item).sort().join() !== 'x,y')) reject('invalid_action', 'path holds 1 to 30 points {x, y} between the start and the end.');
+        if (action.path.some(({ x, y }) => ![x, y].every(value => Number.isInteger(value) && value >= 0))) reject('invalid_coordinates', 'Use nonnegative integer coordinates.');
+      }
+      break;
+    case 'select_text':
+      text('elementId', LIMITS.elementId); text('text', LIMITS.findText);
+      if (action.occurrence !== undefined && (!Number.isInteger(action.occurrence) || action.occurrence < 1 || action.occurrence > LIMITS.occurrence)) reject('invalid_action', 'occurrence counts from 1 to 100.');
+      break;
     case 'invoke': text('elementId', LIMITS.elementId); break;
     case 'accessibility_action':
       text('elementId', LIMITS.elementId);
@@ -105,10 +119,17 @@ function validateAction(action, observation) {
   for (const [x, y] of points) {
     if (action[x] >= observation.bounds.width || action[y] >= observation.bounds.height) reject('invalid_coordinates', 'Use integer coordinates inside the observed window.');
   }
+  for (const { x, y } of action.path ?? []) {
+    if (x >= observation.bounds.width || y >= observation.bounds.height) reject('invalid_coordinates', 'Every path point must be inside the observed window.');
+  }
   if (action.elementId !== undefined && !(observation.elements ?? []).some(item => item.id === action.elementId && item.enabled !== false)) reject('unknown_element', 'Choose an enabled element from the latest observation.');
   if (action.type === 'accessibility_action') {
     const matches = (observation.elements ?? []).filter(item => item.id === action.elementId);
     if (matches.length !== 1 || !offersAction(matches[0], action.action)) reject('unsupported_action', 'This exact control did not offer that action in the observation.');
+  }
+  if (action.type === 'select_text') {
+    const matches = (observation.elements ?? []).filter(item => item.id === action.elementId);
+    if (matches.length !== 1 || !SELECT_TEXT_TYPES.has(matches[0].controlType)) reject('unsupported_action', 'select_text needs one Edit, Document, Text or ComboBox control.');
   }
   return checked;
 }
@@ -143,11 +164,13 @@ function actionSupport(observationTtlMs = 60000) {
         nonzero: true, positive: 'down', target: 'smallest-enabled-onscreen-element-containing-point', placement: 'element-center',
         point: { maxAbsDelta: LIMITS.wheel, step: LIMITS.wheelStep, nonzeroPair: true, positiveX: 'right', positiveY: 'down',
           order: ['y', 'x'], placement: 'requested-point', requiresSupervisor: true, transport: 'supervised-public-win32' } },
-      drag: { targets: ['fromPoint', 'toPoint'], button: 'left', buttons: [...BUTTONS], modifiers: [...POINTER_MODIFIERS] },
+      drag: { targets: ['fromPoint', 'toPoint'], button: 'left', buttons: [...BUTTONS], modifiers: [...POINTER_MODIFIERS], maxPathPoints: LIMITS.pathPoints },
       hover: { targets: ['point', 'elementId'], maxMs: LIMITS.hoverMs, requiresSupervisor: true },
       invoke: { target: 'enabled-elementId' },
       accessibility_action: { target: 'unique-observed-enabled-elementId', actions: [...ACCESSIBILITY_ACTIONS],
-        requiresObservedAction: true, focusControlTypes: [...FOCUS_TYPES], requiresSupervisor: true, fallback: false },
+        requiresObservedAction: true, focusControlTypes: [...FOCUS_TYPES], selectControlTypes: [...SELECT_TYPES], requiresSupervisor: true, fallback: false },
+      select_text: { target: 'unique-observed-enabled-elementId', controlTypes: [...SELECT_TEXT_TYPES], maxLength: LIMITS.findText,
+        maxOccurrence: LIMITS.occurrence, uniqueUnlessOccurrence: true, caseSensitive: true, requiresSupervisor: true, fallback: false },
       set_value: { target: 'enabled-elementId', minLength: 0, maxLength: LIMITS.text, nul: false },
     },
     observation: { defaultDepth: 8, minDepth: 1, maxDepth: 32, ttlMs: observationTtlMs,

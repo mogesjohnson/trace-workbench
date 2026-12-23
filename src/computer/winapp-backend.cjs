@@ -60,7 +60,11 @@ const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWind
 const SAFE_READS = new Set(['tree', 'root', 'focus']);
 const ENGINE_FALLBACK = new Set(['uia_not_served', 'input_not_served', 'capture_blank', 'capture_failed']);
 // Refusals the bridge's pointer verbs give only before their first input event.
-const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked']);
+const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked', 'text_not_found', 'text_ambiguous']);
+// Named actions on one control that only the bridge does, with the receipt each must give.
+const ELEMENT_VERBS = Object.freeze({ setfocus: 'This control cannot take the focus through UI Automation. Click it instead.', select: 'This control cannot be selected through UI Automation. Click it instead.',
+  reveal: 'This control cannot scroll itself into view. Use scroll instead.', selecttext: 'This control does not offer its text for selection. Drag over the text instead.' });
+const NAMED_VERBS = Object.freeze({ focus: 'setfocus', select: 'select', scroll_into_view: 'reveal' });
 
 class BackendError extends Error {
   constructor(code, message, details = {}) {
@@ -396,7 +400,7 @@ class WinappBackend {
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
     const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
-    const mutating = verb === 'activate' || verb === 'invoke' || verb === 'setfocus' || verb === 'value' || pointer;
+    const mutating = verb === 'activate' || verb === 'invoke' || Object.hasOwn(ELEMENT_VERBS, verb) || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
     const result = await providerRequest(this.supervisor?.ready === true, () => this.supervisor?.ready
       ? this.supervisor.run('bridge', args, { signal, timeoutMs: verb === 'keys' ? 15000 : 10000, mutating })
@@ -979,8 +983,8 @@ class WinappBackend {
     const pointerClick = action.type === 'click' && ((action.button ?? 'left') !== 'left' || (action.count ?? 1) !== 1 || action.modifiers !== undefined) || action.type === 'hover';
     const gesture = [...(action.modifiers ?? []), action.button ?? 'left'].join('+');
     const pointWheel = action.type === 'scroll' && action.placement === 'point';
-    if (action.type === 'accessibility_action' && !this.supervisor?.ready) fail('supervision_required', 'Named UIA actions require native supervision.', { outcome: 'not_dispatched' });
-    if ((pointerClick || pointWheel || (action.type === 'drag' && gesture !== 'left')) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
+    if (['accessibility_action', 'select_text'].includes(action.type) && !this.supervisor?.ready) fail('supervision_required', 'Named UIA actions require native supervision.', { outcome: 'not_dispatched' });
+    if ((pointerClick || pointWheel || (action.type === 'drag' && (gesture !== 'left' || action.path))) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
     // The controller has just run the guard; the bounds receipt after this read re-proves identity.
     // Reinspect at the server-retained depth and scope so deeply or narrowly observed controls remain targetable.
     const fresh = await this.targeted(window, signal, observation, action) ?? await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true,
@@ -1053,8 +1057,8 @@ class WinappBackend {
         verb = 'send-keys'; positional = [key]; options = ['--via', 'send-input']; keyArgs = ['chord', key.toLowerCase()]; break;
       }
       case 'drag': verb = 'drag'; positional = [point(action.fromX, action.fromY, captured), point(action.toX, action.toY, captured)];
-        hitPoints = [screen(action.fromX, action.fromY), screen(action.toX, action.toY)];
-        if (resident) { pointerArgs = [...positional.flatMap(item => item.split(',')), ...(gesture === 'left' ? [] : [gesture])]; transport = 'supervised-public-win32'; } break;
+        hitPoints = [screen(action.fromX, action.fromY), ...(action.path ?? []).map(({ x, y }) => screen(x, y)), screen(action.toX, action.toY)];
+        if (resident) { pointerArgs = [...positional.flatMap(item => item.split(',')), ...(gesture === 'left' && !action.path ? [] : [gesture]), ...(action.path ? [action.path.map(({ x, y }) => point(x, y, captured)).join(';')] : [])]; transport = 'supervised-public-win32'; } break;
       case 'scroll': {
         if (pointWheel) {
           pointerArgs = [...point(action.x, action.y, captured).split(','), String(action.deltaX), String(action.deltaY)];
@@ -1075,8 +1079,13 @@ class WinappBackend {
           || old[0].className !== current[0].className) fail('stale_element', 'Named action or exact control binding changed. Observe again.');
         if (action.action === 'toggle' && old[0].toggleState !== current[0].toggleState) fail('stale_element', 'Toggle state changed since observation. Observe again.');
         positional = [choose(action.elementId)]; transport = 'exact-uia-pattern';
-        verb = action.action === 'focus' ? 'setfocus' : 'invoke'; options = ['--action', action.action];
+        verb = NAMED_VERBS[action.action] ?? 'invoke'; options = ['--action', action.action];
         break;
+      }
+      case 'select_text': {
+        const old = observation.elements.filter(item => item.id === action.elementId), current = fresh.elements.filter(item => item.id === action.elementId);
+        if (old.length !== 1 || current.length !== 1 || old[0].automationId !== current[0].automationId || old[0].className !== current[0].className) fail('stale_element', 'The control holding the text changed. Observe again.');
+        positional = [choose(action.elementId)]; transport = 'exact-uia-pattern'; verb = 'selecttext'; break;
       }
       case 'set_value': {
         positional = [choose(action.elementId), action.value];
@@ -1142,14 +1151,14 @@ class WinappBackend {
     progress.primary = true;
     let result, invokedByBridge = false, typedByBridge = false;
     try {
-      const target = action.type === 'invoke' || action.type === 'set_value' || verb === 'setfocus' ? fresh.elements.find(element => element.id === action.elementId) : null;
+      const target = action.type === 'invoke' || action.type === 'set_value' || Object.hasOwn(ELEMENT_VERBS, verb) ? fresh.elements.find(element => element.id === action.elementId) : null;
       if (target && target.name.length <= 1024 && !target.name.includes('\0')) {
-        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name])
+        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name, ...(verb === 'selecttext' ? [action.text, String(action.occurrence ?? 0)] : [])])
           : await this.served('value', window, signal, [target.id, target.controlType, target.name, action.value]);
         if (action.type === 'set_value' && result && (result.performed !== true || result.operation !== 'value')) fail('invalid_native_response', 'Value receipt did not confirm the write.', { outcome: 'unknown' });
       }
-      if (verb === 'setfocus' && !result) fail('unsupported_action', 'This control cannot take the focus through UI Automation. Click it instead.', { outcome: 'not_dispatched', refusedBeforeSend: true });
-      if (verb === 'setfocus' && (result.performed !== true || result.operation !== 'setfocus')) fail('invalid_native_response', 'Focus receipt did not confirm the request.', { outcome: 'unknown' });
+      if (Object.hasOwn(ELEMENT_VERBS, verb) && !result) fail('unsupported_action', ELEMENT_VERBS[verb], { outcome: 'not_dispatched', refusedBeforeSend: true });
+      if (Object.hasOwn(ELEMENT_VERBS, verb) && (result.performed !== true || result.operation !== verb)) fail('invalid_native_response', `The receipt did not confirm ${verb}.`, { outcome: 'unknown' });
       invokedByBridge = Boolean(result);
       if (keyArgs) { result = await this.served('keys', window, signal, keyArgs); typedByBridge = Boolean(result); }
       // The engine would bring the window to the front by itself; only the bridge refuses when it is not.
@@ -1162,12 +1171,12 @@ class WinappBackend {
       if (verb === 'send-keys' && error.code === 'invalid_arguments' && /^Refusing to synthesize /.test(error.message)) {
         error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       }
-      if ((pointerArgs || verb === 'setfocus') && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
+      if ((pointerArgs || Object.hasOwn(ELEMENT_VERBS, verb)) && error instanceof BackendError && REFUSED_BEFORE_POINTER.has(error.code)) error.details = { ...error.details, outcome: 'not_dispatched', refusedBeforeSend: true };
       throw error;
     }
     if (typedByBridge && (result.performed !== true || result.operation !== 'keys')) fail('invalid_native_response', 'Key receipt did not confirm the complete sequence.', { outcome: 'unknown' });
     const keyEvents = 2 * (action.modifiers?.length ?? 0);
-    const expectedEvents = action.type === 'hover' ? 4 : verb === 'drag' ? 23 + keyEvents : action.type === 'scroll' && !pointWheel ? 1 : pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1) + keyEvents;
+    const expectedEvents = action.type === 'hover' ? 4 : verb === 'drag' ? 3 + keyEvents + (action.path ? (action.path.length + 1) * Math.max(4, Math.ceil(20 / (action.path.length + 1))) : 20) : action.type === 'scroll' && !pointWheel ? 1 : pointWheel ? Number(action.deltaX !== 0) + Number(action.deltaY !== 0) : 2 * (action.count ?? 1) + keyEvents;
     if (pointerArgs && (result.performed !== true || result.operation !== verb || result.inputEvents !== expectedEvents)) {
       fail('invalid_native_response', 'Pointer receipt did not confirm the complete sequence.', { outcome: 'unknown' });
     }

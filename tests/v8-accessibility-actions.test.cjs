@@ -64,11 +64,11 @@ test('MCP strict schema and shared parser admit only the bounded named actions; 
   controller.act=async value=>{received.push(value);return{};};
   const[a,b]=InMemoryTransport.createLinkedPair(),server=createComputerServer({controller});await server.connect(b);
   const client=new Client({name:'secondary-test',version:'1'});await client.connect(a);t.after(async()=>{await client.close();await server.close();});
-  for(const name of ['expand','collapse','toggle'])assert.notEqual((await client.callTool({name:'trace_computer_act',arguments:{sessionId:'s',observationId:'o',action:action(name)}})).isError,true);
-  for(const payload of [action('scroll_down'),action('select'),{...action('toggle'),fallback:true},{...action('expand'),x:1}]){
+  for(const name of ['expand','collapse','toggle','select','scroll_into_view'])assert.notEqual((await client.callTool({name:'trace_computer_act',arguments:{sessionId:'s',observationId:'o',action:action(name)}})).isError,true);
+  for(const payload of [action('scroll_down'),action('add_to_selection'),{...action('toggle'),fallback:true},{...action('expand'),x:1}]){
     assert.throws(()=>parseAction(payload));assert.equal((await client.callTool({name:'trace_computer_act',arguments:{sessionId:'s',observationId:'o',action:payload}})).isError,true);
   }
-  assert.equal(received.length,3);
+  assert.equal(received.length,5);
   const support=actionSupport();delete support.actions.accessibility_action;assert.equal(compatibleSupport(support),true);
   const provider=createTraceProvider({app:'fixture',windowId:'1',tools:TOOL_NAMES.map(name=>({name,inputSchema:{}})),callTool:async()=>({structuredContent:{ready:true,support}})});
   assert.equal((await provider.doctor()).ready,true);assert.equal(provider.constraints.nativeSupport.actions.accessibility_action,undefined);
@@ -92,5 +92,30 @@ test('focus is offered for enabled text fields without being listed, and never f
     if (code) await assert.rejects(request, error => error.code === code && error.details?.outcome === outcome); else assert.equal((await request).engine, 'public-uia');
     assert.deepEqual(asked, [[['setfocus', '1234', '456', 'field', 'Edit', 'Same label'], true]]);
     assert.equal(f.calls.some(call => call.provider !== 'bridge' && ['invoke', 'focus', 'set-value', 'send-keys', 'click'].includes(call.args[1])), false);
+  }
+});
+test('select, select_text and drag paths are bounded and tied to the observed control and window', () => {
+  const seen = item => ({ bounds: { width: 100, height: 100 }, elements: [{ id: 'field', enabled: true, secondaryActions: [], ...item }] });
+  for (const controlType of ['ListItem', 'TabItem', 'TreeItem', 'DataItem', 'RadioButton']) assert.equal(validateAction(action('select'), seen({ controlType })).action, 'select');
+  assert.throws(() => validateAction(action('select'), seen({ controlType: 'Button' })), { code: 'unsupported_action' });
+  assert.equal(validateAction(action('scroll_into_view'), seen({ controlType: 'Button' })).action, 'scroll_into_view');
+  const words = { type: 'select_text', elementId: 'field', text: 'two words' };
+  assert.equal(validateAction(words, seen({ controlType: 'Edit' })).text, 'two words');
+  assert.throws(() => validateAction(words, seen({ controlType: 'Button' })), { code: 'unsupported_action' });
+  for (const bad of [{ ...words, text: '' }, { ...words, occurrence: 0 }, { ...words, occurrence: 101 }, { ...words, text: 'x'.repeat(1025) }]) assert.throws(() => parseAction(bad), { code: 'invalid_action' });
+  const drag = { type: 'drag', fromX: 1, fromY: 1, toX: 9, toY: 9 };
+  assert.equal(validateAction({ ...drag, path: [{ x: 5, y: 1 }] }, seen({})).path.length, 1);
+  for (const path of [[], Array(31).fill({ x: 1, y: 1 }), [{ x: 1 }], [{ x: 1, y: 1, z: 1 }], [{ x: 1.5, y: 1 }]]) assert.throws(() => parseAction({ ...drag, path }));
+  assert.throws(() => validateAction({ ...drag, path: [{ x: 100, y: 1 }] }, seen({})), { code: 'invalid_coordinates' });
+});
+
+// Live, a path of more than two points was refused: the contract allowed 30, the bridge's cover check four points in all.
+test('the bridge checks every point of the longest drag path for covering windows', async () => {
+  const fs = require('node:fs'), path = require('node:path'), { LIMITS } = require('../src/computer/action-contract.cjs');
+  const longest = 3 + 2 * (LIMITS.pathPoints + 2);
+  for (const [file, verb] of [['Related.cs', 'HitTest'], ['Uia.cs', 'ElementsAt']]) {
+    const source = fs.readFileSync(path.join(__dirname, '../native/TraceWindowBridge', file), 'utf8');
+    const bound = source.slice(source.indexOf(`void ${verb}(`)).match(/args\.Length is < 5 or > (\d+)/);
+    assert.ok(bound && Number(bound[1]) >= longest, `${verb} takes ${bound?.[1]} arguments, the longest path needs ${longest}`);
   }
 });
