@@ -352,8 +352,19 @@ function deliveredPrefix(before, after, text) {
   return best;
 }
 
+// The outermost pages on screen in a tree of a Chromium window, and whether the read ended above something.
+const pagesOf = node => node?.isOffscreen === true ? [] : node?.type === 'Document' ? [node] : (node?.children ?? []).flatMap(pagesOf);
+const cutShort = node => node?.hasMoreChildren === true || (node?.children ?? []).some(cutShort);
+const pageMissing = node => { const pages = pagesOf(node); return !cutShort(node) && (!pages.length || pages.some(page => !page.children?.length)); };
+// A page is on its way: the browser's reload button stops the load now (its description, see ReloadHint
+// in the bridge). Known for Edge in languages whose Escape key is Esc or Échap, and for Chrome in English.
+const pageLoading = entry => /\b(?:esc|stop loading)\b|échap/i.test(entry.reloadHint ?? '');
+const pageKey = node => pagesOf(node).map(page => `${page.selector} ${page.value ?? ''}`).join('\n');
+const PAGE_WAIT_MS = 600, PAGE_POLL_MS = 25;
 class WinappBackend {
   constructor({ binaryPath = DEFAULT_BINARY, bridgePath = DEFAULT_BRIDGE, indicatorPath = DEFAULT_INDICATOR, run = runProcess, platform = process.platform, arch = process.arch, verify = verifyFiles, verifyBridge = verifyBridgeFiles, verifyIndicator = verifyIndicatorFiles, supervisor } = {}) {
+    this.pagesAsked = new Set();
+    this.pagesSeen = new Map();
     this.binaryPath = binaryPath;
     this.bridgePath = bridgePath;
     this.indicatorPath = indicatorPath;
@@ -601,13 +612,14 @@ class WinappBackend {
   // keeps every Gecko node. A subtree drops the window root, so a depth-1 read supplies it: bounds,
   // the capture selector and the movement guards stay window-level, and the window root stays the
   // first element unless a subtree is requested.
-  async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false } = {}) {
+  async inspect(window, signal, depth = 8, { includeOffscreen = false, rootElementId, interactiveOnly = false, awaitPage = false } = {}) {
     const scoped = rootElementId !== undefined;
     const read = async (args, missing) => {
       const result = part ?? (args.length === 2 ? await this.served('tree', window, signal, [args[1]]) : null)
         ?? await this.command('inspect', ['-w', id(window.id), ...args], signal);
       const entry = result.windows?.find(candidate => String(candidate.hwnd) === window.id);
       if (!entry || entry.coordinateSpace !== 'physical-screen-pixels' || !Array.isArray(entry.elements) || (missing && !entry.elements.length)) fail('invalid_native_response', missing || 'Exact target UIA root was not returned.');
+      if (typeof result.reloadHint === 'string') entry.reloadHint = result.reloadHint;
       return entry;
     };
     // winapp 0.7.1 can answer an unresolved selector with the window root, or fail with a generic
@@ -626,7 +638,35 @@ class WinappBackend {
       try { entry = await read([...deep, '--', selector(rootElementId)]); }
       catch (error) { if (signal?.aborted || !['element_not_found', 'stale_element', 'internal_error'].includes(error.code)) throw error; scopeLost(); }
       if (entry.elements.length !== 1 || entry.elements[0]?.selector !== rootElementId) scopeLost();
-    } else entry = await read(deep, 'Exact target UIA root was not returned.');
+    } else {
+      entry = await read(deep, 'Exact target UIA root was not returned.');
+      // Chromium (Edge, Chrome, Electron) builds a page's tree only once somebody asks: the first read has no
+      // Document at all, a later one has it with its content. Wait for it once per window; a window that
+      // really has no page costs that wait once. A read cut at its depth says nothing about the page.
+      const key = `${window.id}:${window.processCreationTime ?? ''}`;
+      if (/^Chrome_WidgetWin/.test(entry.elements[0]?.className ?? '') && !this.pagesAsked.has(key) && !cutShort(entry.elements[0])) {
+        for (const until = performance.now() + PAGE_WAIT_MS; pageMissing(entry.elements[0]) && performance.now() < until && !signal?.aborted;) {
+          await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
+          entry = await read(deep, 'Exact target UIA root was not returned.');
+        }
+        if (!signal?.aborted) this.pagesAsked.add(key);
+      }
+      // Later a page can be on its way: after a link, a new tab, an address. Until the browser has the
+      // answer it shows the page before, or nothing. Wait for the new one once per load, not on every
+      // look; what is still loading then is said in the observation.
+      if (entry.reloadHint) {
+        const seen = this.pagesSeen.get(key), late = () => pageLoading(entry) && (pageMissing(entry.elements[0]) || pageKey(entry.elements[0]) === seen?.settled);
+        let waited = seen?.waited === true;
+        if (awaitPage && !waited && late()) {
+          for (const until = performance.now() + PAGE_WAIT_MS; late() && performance.now() < until && !signal?.aborted;) {
+            await new Promise(resolve => setTimeout(resolve, PAGE_POLL_MS));
+            entry = await read(deep, 'Exact target UIA root was not returned.');
+          }
+          waited = true;
+        }
+        this.pagesSeen.set(key, pageLoading(entry) ? { settled: seen?.settled, waited } : { settled: pageKey(entry.elements[0]), waited: false });
+      }
+    }
     const root = (windowEntry ?? entry).elements[0];
     const flat = [], hierarchy = [], active = new WeakSet();
     let visited = 0, kept = 0, offscreenOmitted = 0, filteredOut = 0, truncated = false;
@@ -665,7 +705,12 @@ class WinappBackend {
     for (const element of starts) visit(element);
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
-      ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
+      ...(pageLoading(entry) ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
+  }
+  // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.
+  async focusedItem(window, signal) {
+    const read = await this.served('focus', window, signal);
+    return read?.hasFocus === true && object(read.element) && typeof read.element.selector === 'string' && read.element.selector ? elementItem(read.element) : null;
   }
   // What an action needs of the window now, without a whole tree: the root's bounds and class, and the one
   // control the action names (for keys, the control seen with the focus), which the bridge reads again as
@@ -678,12 +723,14 @@ class WinappBackend {
     if (keys && action.expectedFocusElementId !== undefined && action.expectedFocusElementId !== elementId) return null;
     const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
     if (elementId && old?.length !== 1) return null;
-    const read = await this.served('root', window, signal, elementId ? [elementId] : []);
+    // A control named from the focus alone is in no tree of the bridge, so the focus is asked for it again.
+    const added = keys && elementId === observation.focusAdded;
+    const read = await this.served('root', window, signal, elementId && !added ? [elementId] : []);
     if (!read || typeof read.className !== 'string' || (keys && mayConfirm(window, read.className))) return null;
     const elements = [];
     if (elementId) {
-      const now = object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
-      if (!now || now.name !== old[0].name || now.controlType !== old[0].controlType || (now.offscreen && !old[0].offscreen)) return null;
+      const now = added ? await this.focusedItem(window, signal) : object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
+      if (!now || now.id !== elementId || now.name !== old[0].name || now.controlType !== old[0].controlType || (now.offscreen && !old[0].offscreen)) return null;
       elements.push(now);
     }
     return { bounds: bounds(read.bounds), rootClassName: read.className, elements, targeted: true };
@@ -901,7 +948,7 @@ class WinappBackend {
     // to name the focused control. The list the caller already has serves for that; everything else here
     // is read fresh. Whatever does not fit that list exactly gets the whole read below.
     const reused = known && !restored && rootElementId === undefined ? await measure('uia', () => this.knownState(window, signal, known)) : null;
-    const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly }));
+    const state = reused ?? await measure('uia', () => this.inspect(window, signal, depth, { includeOffscreen, rootElementId, interactiveOnly, awaitPage: true }));
     geometry = await measure('geometry', () => this.bridge('bounds', window, signal));
     const captured = captureBounds(bounds(geometry.frameBounds), state.bounds);
     await measure('identity', () => this.identity(window, signal, geometry));
@@ -949,6 +996,13 @@ class WinappBackend {
       }
     }
     catch (error) { if (signal?.aborted) throw error; focused = { available: false, code: error.code || 'focus_query_failed' }; }
+    if (reused && known.focusOnChosen && focused.hasFocus && !focused.elementId) {
+      const chosen = await measure('focus', () => this.focusedItem(window, signal));
+      if (chosen && !state.elements.some(item => item.id === chosen.id)) {
+        const elements = [...state.elements, chosen], again = await measure('focus', () => this.focused(window, signal, elements));
+        if (again.elementId === chosen.id) { state.elements = elements; state.focusAdded = chosen.id; focused = again; }
+      }
+    }
     if (reused && !focused.elementId) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
     if (window.processCreationTime !== undefined && afterGeometry.processCreationTime !== window.processCreationTime) fail('window_identity_changed', 'The selected process was replaced.');
     return { ...state, ...(documentRead ? { documentRead } : {}), window: { ...current, bounds: captured }, bounds: captured, uiaBounds: state.bounds, nativeWindowBounds: bounds(geometry.windowBounds), frameBounds: bounds(geometry.frameBounds), ...(Number.isInteger(afterGeometry.dpi) && afterGeometry.dpi > 0 ? { dpi: afterGeometry.dpi } : {}), ...(typeof afterGeometry.dpiAwareness === 'string' ? { dpiAwareness: afterGeometry.dpiAwareness } : {}), focused,
@@ -962,7 +1016,7 @@ class WinappBackend {
     if (known.rootElementId !== undefined || !known.uiaBounds || typeof known.rootClassName !== 'string') return null;
     const root = await this.served('root', window, signal);
     if (!root || root.className !== known.rootClassName || mayConfirm(window, root.className) || !sameBounds(bounds(root.bounds), known.uiaBounds)) return null;
-    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, ...state } = known;
+    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, ...state } = known;
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it
@@ -1195,7 +1249,8 @@ class WinappBackend {
     // A shortfall (status missing) is returned, not thrown: the controller still refreshes the
     // observation, then reports the act as unknown with text_not_delivered.
     return { performed: true, type: action.type, engine: pointerArgs || typedByBridge ? 'public-win32-sendinput' : invokedByBridge ? 'public-uia' : 'winapp', version: pointerArgs || invokedByBridge || typedByBridge ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
-      ...(textDelivery ? { textDelivery } : {}), ...(verb === 'finditem' && result.item ? { item: result.item } : {}) };
+      ...(textDelivery ? { textDelivery } : {}), ...(verb === 'finditem' && result.item ? { item: result.item } : {}),
+      ...(verb === 'select' || verb === 'finditem' && action.select ? { keysReach: result.keysReach ?? 'unknown' } : {}) };
   }
   // The focused control's text, or undefined when it cannot be read exactly (no TextPattern, a
   // password field, truncated at the read bound, or a control that changed).

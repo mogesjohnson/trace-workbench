@@ -11,7 +11,7 @@ const button = (id, x, extra = {}) => ({ id, name: `Button ${id}`, controlType: 
 const click = elementId => ({ type: 'click', elementId });
 
 // `after(n)` changes what the window shows once n inputs were sent; `fail(n)` makes input n fail.
-async function setup(t, { after = () => ({}), fail = () => null, on, seen = () => {} } = {}) {
+async function setup(t, { after = () => ({}), fail = () => null, on, seen = () => {}, native = {} } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-sequence-'));
   const window = { id: '7', pid: 9, processName: 'app', title: 'App' };
   const sent = [], pictures = [];
@@ -23,7 +23,7 @@ async function setup(t, { after = () => ({}), fail = () => null, on, seen = () =
         focused: { available: true, hasFocus: true, elementId: 'a' }, targetState: { enabled: true, minimized: false, foreground: true }, relatedWindows: { available: true, windows: [] },
         ...(screenshotPath ? { screenshot: { path: screenshotPath } } : {}), ...after(sent.length), ...told };
     },
-    act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type }; },
+    act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type, ...native }; },
     close: async () => {},
     ...(on ? { elementsAt: async (_, points) => points.map(({ x }) => on(x, sent.length)) } : {}),
   };
@@ -200,6 +200,15 @@ test('the control list is only carried over to a step that is a key or text, and
   assert.deepEqual(reads, [[1, true], [1, false]]);
   assert.ok(stopped.observationId); assert.ok(stopped.summary);
 });
+test('only a key right after the focus was proven on the chosen item may name that item without a whole read', async t => {
+  const run = async (keysReach, next) => { const told = [], c = await setup(t, { native: keysReach ? { keysReach } : {}, seen: ({ known }) => { told.push(known?.focusOnChosen); return {}; } });
+    told.length = 0; await c.act(click('a'), [next]); return told[0]; };
+  const key = { type: 'press_key', key: 'down' };
+  assert.equal(await run('item', key), true);
+  for (const reach of ['list', 'elsewhere', 'unknown', undefined]) assert.equal(await run(reach, key), undefined, String(reach));
+  assert.equal(await run('item', { type: 'type_text', text: 'x' }), undefined);
+  assert.equal(await run('item', click('b')), undefined);
+});
 test('only a plain click on a text field followed by typing asks the look to wait for the focus', async t => {
   const waits = [], elements = [button('a', 0), button('b', 30, { controlType: 'Edit' }), button('c', 60)], seen = ({ awaitFocus }) => { waits.push(awaitFocus); return { elements }; };
   const run = async (first, next) => { const c = await setup(t, { seen }); waits.length = 0; const done = await c.act(first, [next]); assert.equal(done.outcome, 'completed'); return waits[0]; };
@@ -209,4 +218,14 @@ test('only a plain click on a text field followed by typing asks the look to wai
   assert.equal(await run(click('a'), type), undefined);
   assert.equal(await run({ ...click('b'), button: 'right' }, type), undefined);
   assert.equal(await run(click('b'), click('c')), undefined);
+});
+test('a key after a selection is sent only when the focus went to the item or its list', () => {
+  const { sequenceChange } = require('../src/computer/controller.cjs'), seen = { elements: [], bounds: { x: 0, y: 0, width: 9, height: 9 } };
+  const after = (keysReach, action) => sequenceChange(action, seen, seen, { outcome: 'completed', ...(keysReach ? { keysReach } : {}) })?.code;
+  const key = { type: 'press_key', key: 'delete' }, text = { type: 'type_text', text: 'a' };
+  for (const action of [key, text]) {
+    for (const reach of ['elsewhere', 'unknown']) assert.equal(after(reach, action), 'sequence_focus_elsewhere');
+    for (const reach of ['item', 'list', undefined]) assert.equal(after(reach, action), undefined);
+  }
+  assert.equal(after('elsewhere', { type: 'scroll', deltaX: 0, deltaY: 120 }), undefined);
 });

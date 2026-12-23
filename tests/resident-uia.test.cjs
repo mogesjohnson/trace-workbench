@@ -222,3 +222,62 @@ test('a known control list replaces the tree read only while the root and the fo
   const box = await look({ processName: 'explorer', target: { ...window, processName: 'explorer' }, root: { className: '#32770' }, known: state => ({ ...state, rootClassName: '#32770' }) });
   assert.ok(box.trees >= 1); assert.equal(box.state.elementsReused, undefined);
 });
+test('an item the bridge has just selected and focused is named without a tree read, and a key goes only to it', async () => {
+  const row = { ...button, selector: 'row9', name: 'row 9', type: 'ListItem', automationId: undefined };
+  const run = async ({ chosen = true, focus = row, later = focus } = {}) => {
+    const f = withRoot(fixture(), { ...button }, { className: 'Main' }), first = await f.backend.observe({ window, includeScreenshot: false, related: true });
+    const inner = f.backend.supervisor.run; let now = focus; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      if (provider === 'bridge' && args[0] === 'focus') return { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: now }) };
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), className: 'Main' }) } : reply; };
+    const state = await f.backend.observe({ window, includeScreenshot: false, related: true, known: { ...first, rootClassName: 'Main', ...(chosen ? { focusOnChosen: true } : {}) } });
+    const looked = sent(f, 'tree').length; f.calls.length = 0; now = later;
+    const result = await f.backend.act({ window, observation: state, action: { type: 'press_key', key: 'down' } }).catch(error => error);
+    return { state, looked, result, trees: sent(f, 'tree').length, keys: sent(f, 'keys').length };
+  };
+  const good = await run();
+  assert.deepEqual([good.looked, good.state.focused.elementId, good.state.focusAdded, good.state.focusOnChosen], [0, 'row9', 'row9', undefined]);
+  assert.deepEqual([good.result.performed, good.trees, good.keys], [true, 0, 1], String(good.result.message));
+  // Without the proof from the bridge the window is read whole, as before.
+  assert.ok((await run({ chosen: false })).looked >= 1);
+  // The focus went on to something else before the key: nothing is sent.
+  for (const later of [{ ...row, selector: 'row8', name: 'row 8' }, { ...row, name: 'other' }, { ...button }]) {
+    const moved = await run({ later }); assert.deepEqual([moved.result.details?.outcome, moved.keys], ['not_dispatched', 0], later.name);
+  }
+});
+// Chromium builds a page's tree only after the first request: that read has no Document at all.
+test('the first look at a Chromium window waits for its page, once, and only there', async () => {
+  const page = { selector: 'page', type: 'Document', x: 10, y: 20, width: 100, height: 80 }, full = { ...page, children: [{ ...button }] };
+  const run = async (className, answers) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let reads = 0;
+    backend.served = async verb => verb !== 'tree' ? null : { windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className, ...rect, children: answers[Math.min(reads++, answers.length - 1)] }] }] };
+    const first = await backend.inspect(window, undefined, 32), after = reads; await backend.inspect(window, undefined, 32);
+    return { ids: first.elements.map(element => element.id), after, second: reads - after };
+  };
+  assert.deepEqual(await run('Chrome_WidgetWin_1', [[], [{ ...page }], [full]]), { ids: ['root', 'page', 'go'], after: 3, second: 1 });
+  assert.deepEqual(await run('Chrome_WidgetWin_1', [[full]]), { ids: ['root', 'page', 'go'], after: 1, second: 1 });
+  assert.deepEqual(await run('Other', [[], [full]]), { ids: ['root'], after: 1, second: 1 });
+  const cut = await run('Chrome_WidgetWin_1', [[{ selector: 'pane', type: 'Pane', ...rect, hasMoreChildren: true }], [full], [full]]);
+  assert.deepEqual([cut.after, cut.second], [1, 1], 'a read cut at its depth does not wait');
+  const none = await run('Chrome_WidgetWin_1', [[]]);
+  assert.ok(none.after > 3 && none.second === 1, 'a window without a page waits once');
+});
+
+test('a look while the browser still loads waits for the new page once per load and says so', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, idle = 'Refresh (Ctrl+R)', busy = 'Stop (Esc)', window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const doc = name => [{ selector: name, type: 'Document', value: `http://x/${name}`, ...rect, children: [{ selector: `${name}-text`, type: 'Text', ...rect }] }];
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let queue = [], reads = 0;
+  backend.served = async verb => { if (verb !== 'tree') return null; reads++; const [reloadHint, children] = queue.length > 1 ? queue.shift() : queue[0];
+    return { reloadHint, windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'Chrome_WidgetWin_1', ...rect, children }] }] }; };
+  const look = async (answers, awaitPage = true) => { queue = answers; reads = 0; const got = await backend.inspect(window, undefined, 32, { awaitPage }); return [got.elements[1]?.id, got.pageLoading === true, reads]; };
+  assert.deepEqual(await look([[idle, doc('a')]]), ['a', false, 1]);
+  assert.deepEqual(await look([[busy, doc('a')], [busy, doc('a')], [idle, doc('b')]]), ['b', false, 3], 'the page before is not returned when the new one comes in time');
+  assert.deepEqual(await look([[busy, []], [busy, doc('c')]]), ['c', true, 2], 'new content ends the wait, the load is still reported');
+  assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'a new page that loads on costs no wait');
+  assert.deepEqual(await look([[idle, doc('c')]]), ['c', false, 1]);
+  assert.deepEqual(await look([[busy, doc('c')]], false), ['c', true, 1], 'the check before an action never waits');
+  const slow = await look([[busy, doc('c')]]);
+  assert.ok(slow[0] === 'c' && slow[1] && slow[2] > 3, 'a slow answer is waited for, bounded, then reported');
+  assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'and only once per load');
+  assert.deepEqual(await look([[undefined, doc('c')]]), ['c', false, 1], 'no reload button, no claim');
+});

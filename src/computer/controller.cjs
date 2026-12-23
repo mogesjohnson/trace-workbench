@@ -177,6 +177,9 @@ function sequenceChange(action, before, fresh, last, cover) {
   if (!before || !fresh) return stop('stale_observation', 'No fresh observation is available for the next step.');
   if (last?.ownedModal || fresh.targetState?.enabled === false) return stop('sequence_modal_opened', 'A dialog opened. Observe it before the next step.');
   if (last?.scopeLost) return stop('sequence_scope_lost', 'The observed part of the window is gone. Observe again.');
+  // A key goes to the focus, not to what was just selected: some applications move only the selection.
+  if (['press_key', 'type_text'].includes(action.type) && ['elsewhere', 'unknown'].includes(last?.keysReach))
+    return stop('sequence_focus_elsewhere', 'The item was selected, but the keyboard focus is not on it, so the key would act on something else. Observe before sending keys.');
   const same = (a, b) => a?.id === b?.id && a?.name === b?.name && a?.controlType === b?.controlType;
   if (action.elementId !== undefined) {
     const was = (before.elements ?? []).filter(item => item.id === action.elementId), now = (fresh.elements ?? []).filter(item => item.id === action.elementId);
@@ -231,6 +234,7 @@ function actSummary(before, fresh) {
   const titleChanged = before.window?.title !== fresh.window?.title;
   return { elementCount: fresh.elements?.length ?? 0, focused: compactFocus(fresh.focused),
     ...(titleChanged ? { titleChanged: true, title: short(fresh.window?.title) } : {}),
+    ...(fresh.accessibility?.pageLoading ? { pageLoading: true } : {}),
     targetState: fresh.targetState, changes: elementDiff(before.elements, fresh.elements),
     // A menu or tooltip the action opened is reported here, so a summary shows it without an observe.
     ...(fresh.relatedWindows?.available === false || fresh.relatedWindows?.windows?.length ? { relatedWindows: fresh.relatedWindows } : {}) };
@@ -412,7 +416,7 @@ function createComputerController(options = {}) {
     session.window = current; session.observation = null;
     await record(session, { type: 'modal_followed', windowId: current.id, pid: current.pid });
   }
-  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, keysNext = false) {
+  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, next) {
     if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
     const session = getSession(sessionId);
     signal = markedSignal(signal);
@@ -440,10 +444,13 @@ function createComputerController(options = {}) {
       // The fresh observation always runs server-side so the next action has authority. Only
       // `full` returns it; it keeps the consumed observation's depth, offscreen, scope and image setting.
       const snapshot = observation.snapshot;
+      // The bridge has just proved that the focus is on the item it selected. That item is often new to the
+      // caller's list, and naming this one control needs no second read of the whole window.
+      const focusOnChosen = type => type === 'press_key' && nativeResult?.keysReach === 'item';
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -472,7 +479,7 @@ function createComputerController(options = {}) {
       await reportModal(session, fresh, signal);
       const modal = fresh.ownedModal ? { ownedModal: fresh.ownedModal } : {};
       if (returnObservation === 'full') return { ...completed, nativeResult, observation: fresh };
-      if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...modal };
+      if (returnObservation === 'none') return { ...completed, observationId: fresh.observationId, ...(nativeResult?.keysReach ? { keysReach: nativeResult.keysReach } : {}), ...modal };
       return { ...completed, nativeResult, observationId: fresh.observationId, summary: actSummary(baseline ?? observation.result, fresh), ...modal };
     } catch (error) {
       session.observation = null;
@@ -548,7 +555,7 @@ function createComputerController(options = {}) {
           if (changed) throw changed;
         }
         last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base,
-          !final && ['type_text', 'press_key'].includes(actions[index + 1].type));
+          final ? undefined : actions[index + 1].type);
       } catch (error) {
         if (!index) throw error; // nothing was sent: the same rejection as a single action
         const outcome = error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';
@@ -658,7 +665,7 @@ function createComputerController(options = {}) {
       sessionId: session.id, observationId, window: interactiveOnly ? leanWindow(snapshot.window) : snapshot.window, bounds,
       elements: interactiveOnly ? (snapshot.elements ?? []).map(leanElement) : snapshot.elements ?? [], observedAt: new Date(observedAtMs).toISOString(),
       coordinateSpace: 'window-local-physical-pixels', coordinates: coordinateContract(bounds, snapshot.dpi, screenshot, snapshot.dpiAwareness), captureMethod: snapshot.captureMethod ?? 'native-window',
-      accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth,
+      accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth, ...(snapshot.pageLoading === true ? { pageLoading: true } : {}),
         ...(Number.isInteger(snapshot.offscreenOmitted) && snapshot.offscreenOmitted > 0 ? { offscreenOmitted: snapshot.offscreenOmitted } : {}),
         ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
         ...(Array.isArray(snapshot.hierarchy) && snapshot.hierarchy.length ? { hierarchy: snapshot.hierarchy } : {}) },
