@@ -11,7 +11,7 @@ const button = (id, x, extra = {}) => ({ id, name: `Button ${id}`, controlType: 
 const click = elementId => ({ type: 'click', elementId });
 
 // `after(n)` changes what the window shows once n inputs were sent; `fail(n)` makes input n fail.
-async function setup(t, { after = () => ({}), fail = () => null, on, seen = () => {} } = {}) {
+async function setup(t, { after = () => ({}), fail = () => null, on, seen = () => {}, native = {} } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-sequence-'));
   const window = { id: '7', pid: 9, processName: 'app', title: 'App' };
   const sent = [], pictures = [];
@@ -23,7 +23,7 @@ async function setup(t, { after = () => ({}), fail = () => null, on, seen = () =
         focused: { available: true, hasFocus: true, elementId: 'a' }, targetState: { enabled: true, minimized: false, foreground: true }, relatedWindows: { available: true, windows: [] },
         ...(screenshotPath ? { screenshot: { path: screenshotPath } } : {}), ...after(sent.length), ...told };
     },
-    act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type }; },
+    act: async ({ action }) => { const error = fail(sent.length + 1); if (error) throw error; sent.push(action); return { performed: true, type: action.type, ...native }; },
     close: async () => {},
     ...(on ? { elementsAt: async (_, points) => points.map(({ x }) => on(x, sent.length)) } : {}),
   };
@@ -199,6 +199,15 @@ test('the control list is only carried over to a step that is a key or text, and
   assert.deepEqual([stopped.outcome, stopped.error.code, s.sent.length], ['partial', 'sequence_modal_opened', 1]);
   assert.deepEqual(reads, [[1, true], [1, false]]);
   assert.ok(stopped.observationId); assert.ok(stopped.summary);
+});
+test('only a key right after the focus was proven on the chosen item may name that item without a whole read', async t => {
+  const run = async (keysReach, next) => { const told = [], c = await setup(t, { native: keysReach ? { keysReach } : {}, seen: ({ known }) => { told.push(known?.focusOnChosen); return {}; } });
+    told.length = 0; await c.act(click('a'), [next]); return told[0]; };
+  const key = { type: 'press_key', key: 'down' };
+  assert.equal(await run('item', key), true);
+  for (const reach of ['list', 'elsewhere', 'unknown', undefined]) assert.equal(await run(reach, key), undefined, String(reach));
+  assert.equal(await run('item', { type: 'type_text', text: 'x' }), undefined);
+  assert.equal(await run('item', click('b')), undefined);
 });
 test('only a plain click on a text field followed by typing asks the look to wait for the focus', async t => {
   const waits = [], elements = [button('a', 0), button('b', 30, { controlType: 'Edit' }), button('c', 60)], seen = ({ awaitFocus }) => { waits.push(awaitFocus); return { elements }; };

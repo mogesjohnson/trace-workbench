@@ -686,6 +686,11 @@ class WinappBackend {
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
       ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
+  // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.
+  async focusedItem(window, signal) {
+    const read = await this.served('focus', window, signal);
+    return read?.hasFocus === true && object(read.element) && typeof read.element.selector === 'string' && read.element.selector ? elementItem(read.element) : null;
+  }
   // What an action needs of the window now, without a whole tree: the root's bounds and class, and the one
   // control the action names (for keys, the control seen with the focus), which the bridge reads again as
   // the same UIA element. Null whenever that cannot be told exactly; the caller then reads the tree.
@@ -697,12 +702,14 @@ class WinappBackend {
     if (keys && action.expectedFocusElementId !== undefined && action.expectedFocusElementId !== elementId) return null;
     const old = elementId ? observation.elements?.filter(element => element.id === elementId) : [];
     if (elementId && old?.length !== 1) return null;
-    const read = await this.served('root', window, signal, elementId ? [elementId] : []);
+    // A control named from the focus alone is in no tree of the bridge, so the focus is asked for it again.
+    const added = keys && elementId === observation.focusAdded;
+    const read = await this.served('root', window, signal, elementId && !added ? [elementId] : []);
     if (!read || typeof read.className !== 'string' || (keys && mayConfirm(window, read.className))) return null;
     const elements = [];
     if (elementId) {
-      const now = object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
-      if (!now || now.name !== old[0].name || now.controlType !== old[0].controlType || (now.offscreen && !old[0].offscreen)) return null;
+      const now = added ? await this.focusedItem(window, signal) : object(read.element) && read.element.selector === elementId ? elementItem(read.element) : null;
+      if (!now || now.id !== elementId || now.name !== old[0].name || now.controlType !== old[0].controlType || (now.offscreen && !old[0].offscreen)) return null;
       elements.push(now);
     }
     return { bounds: bounds(read.bounds), rootClassName: read.className, elements, targeted: true };
@@ -968,6 +975,13 @@ class WinappBackend {
       }
     }
     catch (error) { if (signal?.aborted) throw error; focused = { available: false, code: error.code || 'focus_query_failed' }; }
+    if (reused && known.focusOnChosen && focused.hasFocus && !focused.elementId) {
+      const chosen = await measure('focus', () => this.focusedItem(window, signal));
+      if (chosen && !state.elements.some(item => item.id === chosen.id)) {
+        const elements = [...state.elements, chosen], again = await measure('focus', () => this.focused(window, signal, elements));
+        if (again.elementId === chosen.id) { state.elements = elements; state.focusAdded = chosen.id; focused = again; }
+      }
+    }
     if (reused && !focused.elementId) return this.observe({ window, screenshotPath, signal, depth, includeScreenshot, documentElementId, visualOnly, includeOffscreen, rootElementId, interactiveOnly, related, relatedImagePrefix });
     if (window.processCreationTime !== undefined && afterGeometry.processCreationTime !== window.processCreationTime) fail('window_identity_changed', 'The selected process was replaced.');
     return { ...state, ...(documentRead ? { documentRead } : {}), window: { ...current, bounds: captured }, bounds: captured, uiaBounds: state.bounds, nativeWindowBounds: bounds(geometry.windowBounds), frameBounds: bounds(geometry.frameBounds), ...(Number.isInteger(afterGeometry.dpi) && afterGeometry.dpi > 0 ? { dpi: afterGeometry.dpi } : {}), ...(typeof afterGeometry.dpiAwareness === 'string' ? { dpiAwareness: afterGeometry.dpiAwareness } : {}), focused,
@@ -981,7 +995,7 @@ class WinappBackend {
     if (known.rootElementId !== undefined || !known.uiaBounds || typeof known.rootClassName !== 'string') return null;
     const root = await this.served('root', window, signal);
     if (!root || root.className !== known.rootClassName || mayConfirm(window, root.className) || !sameBounds(bounds(root.bounds), known.uiaBounds)) return null;
-    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, ...state } = known;
+    const { screenshot, captureMethod, actionCoordinateSpace, documentRead, relatedWindows, focused, focusOnChosen, ...state } = known;
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it

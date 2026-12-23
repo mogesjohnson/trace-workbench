@@ -222,6 +222,29 @@ test('a known control list replaces the tree read only while the root and the fo
   const box = await look({ processName: 'explorer', target: { ...window, processName: 'explorer' }, root: { className: '#32770' }, known: state => ({ ...state, rootClassName: '#32770' }) });
   assert.ok(box.trees >= 1); assert.equal(box.state.elementsReused, undefined);
 });
+test('an item the bridge has just selected and focused is named without a tree read, and a key goes only to it', async () => {
+  const row = { ...button, selector: 'row9', name: 'row 9', type: 'ListItem', automationId: undefined };
+  const run = async ({ chosen = true, focus = row, later = focus } = {}) => {
+    const f = withRoot(fixture(), { ...button }, { className: 'Main' }), first = await f.backend.observe({ window, includeScreenshot: false, related: true });
+    const inner = f.backend.supervisor.run; let now = focus; f.calls.length = 0;
+    f.backend.supervisor.run = async (provider, args, options) => { const reply = await inner(provider, args, options);
+      if (provider === 'bridge' && args[0] === 'focus') return { ...reply, stdout: JSON.stringify({ hwnd: '1234', pid: 456, hasFocus: true, element: now }) };
+      return provider === 'bridge' && args[0] === 'root' ? { ...reply, stdout: JSON.stringify({ ...JSON.parse(reply.stdout), className: 'Main' }) } : reply; };
+    const state = await f.backend.observe({ window, includeScreenshot: false, related: true, known: { ...first, rootClassName: 'Main', ...(chosen ? { focusOnChosen: true } : {}) } });
+    const looked = sent(f, 'tree').length; f.calls.length = 0; now = later;
+    const result = await f.backend.act({ window, observation: state, action: { type: 'press_key', key: 'down' } }).catch(error => error);
+    return { state, looked, result, trees: sent(f, 'tree').length, keys: sent(f, 'keys').length };
+  };
+  const good = await run();
+  assert.deepEqual([good.looked, good.state.focused.elementId, good.state.focusAdded, good.state.focusOnChosen], [0, 'row9', 'row9', undefined]);
+  assert.deepEqual([good.result.performed, good.trees, good.keys], [true, 0, 1], String(good.result.message));
+  // Without the proof from the bridge the window is read whole, as before.
+  assert.ok((await run({ chosen: false })).looked >= 1);
+  // The focus went on to something else before the key: nothing is sent.
+  for (const later of [{ ...row, selector: 'row8', name: 'row 8' }, { ...row, name: 'other' }, { ...button }]) {
+    const moved = await run({ later }); assert.deepEqual([moved.result.details?.outcome, moved.keys], ['not_dispatched', 0], later.name);
+  }
+});
 // Chromium builds a page's tree only after the first request: that read has no Document at all.
 test('the first look at a Chromium window waits for its page, once, and only there', async () => {
   const page = { selector: 'page', type: 'Document', x: 10, y: 20, width: 100, height: 80 }, full = { ...page, children: [{ ...button }] };

@@ -415,7 +415,7 @@ function createComputerController(options = {}) {
     session.window = current; session.observation = null;
     await record(session, { type: 'modal_followed', windowId: current.id, pid: current.pid });
   }
-  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, keysNext = false) {
+  async function performAct({ sessionId, observationId, action, returnObservation = 'summary' }, signal, baseline, next) {
     if (!RETURN_OBSERVATIONS.includes(returnObservation)) throw Object.assign(fail('invalid_argument', 'returnObservation must be full, summary or none.'), { details: { outcome: 'not_dispatched' } });
     const session = getSession(sessionId);
     signal = markedSignal(signal);
@@ -443,10 +443,13 @@ function createComputerController(options = {}) {
       // The fresh observation always runs server-side so the next action has authority. Only
       // `full` returns it; it keeps the consumed observation's depth, offscreen, scope and image setting.
       const snapshot = observation.snapshot;
+      // The bridge has just proved that the focus is on the item it selected. That item is often new to the
+      // caller's list, and naming this one control needs no second read of the whole window.
+      const focusOnChosen = type => type === 'press_key' && nativeResult?.keysReach === 'item';
       const refresh = scope => observeInternal(session, signal, { depth: snapshot.depth, mode: 'full',
         includeOffscreen: snapshot.includeOffscreen === true, scope, metrics: snapshot.metrics === true,
         screenshot: returnObservation === 'full' ? snapshot.screenshotPreference ?? 'full' : 'none',
-        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(keysNext ? { known: snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
+        screenshotPreference: snapshot.screenshotPreference ?? 'full', relatedImages: returnObservation === 'full' && snapshot.relatedImages === true, ...(['type_text', 'press_key'].includes(next) ? { known: focusOnChosen(next) ? { ...snapshot, focusOnChosen: true } : snapshot, awaitFocus: clickedField(checked, snapshot) } : {}) });
       const scope = { ...(snapshot.rootElementId === undefined ? {} : { rootElementId: snapshot.rootElementId }), ...(snapshot.interactiveOnly ? { interactiveOnly: true } : {}) };
       let fresh, scopeLost = false;
       try { fresh = await refresh(scope); }
@@ -551,7 +554,7 @@ function createComputerController(options = {}) {
           if (changed) throw changed;
         }
         last = await performAct({ sessionId: request.sessionId, observationId, action, returnObservation: final ? returnObservation : 'none' }, signal, base,
-          !final && ['type_text', 'press_key'].includes(actions[index + 1].type));
+          final ? undefined : actions[index + 1].type);
       } catch (error) {
         if (!index) throw error; // nothing was sent: the same rejection as a single action
         const outcome = error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown';

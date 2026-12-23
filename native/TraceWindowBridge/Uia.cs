@@ -393,15 +393,25 @@ internal static partial class Program
         {
             var place = FocusPlace(item, holder);
             if (place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
-            try { item.SetFocus(); } catch (Exception) { }
-            place = FocusSoon(item, holder);
-            if (place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
+            const int focusable = 30009, gridCell = 30029; // UIA_IsKeyboardFocusable, UIA_IsGridItemPatternAvailable
+            // An item that says it takes no focus is asked last: waiting for it first cost 40 ms in every WPF grid.
+            var takes = item.BuildUpdatedCache(UiaCache(ScopeElement, focusable))?.GetCachedPropertyValue(focusable) is true;
+            if (takes)
+            {
+                try { item.SetFocus(); } catch (Exception) { }
+                place = FocusSoon(item, holder);
+                if (place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
+            }
             // The row of a grid often takes no focus itself, its cells do. Only a cell: a button in the row
             // would be pressed by the next Enter or Space.
-            const int focusable = 30009, gridCell = 30029; // UIA_IsKeyboardFocusable, UIA_IsGridItemPatternAvailable
             var cell = Automation.CreateAndCondition(Automation.CreatePropertyCondition(focusable, true), Automation.CreatePropertyCondition(gridCell, true));
-            if (item.FindAllBuildCache(2, cell, NodeCache(ScopeElement)) is not { Length: > 0 } cells) return place;
-            try { cells.GetElement(0).SetFocus(); } catch (Exception) { }
+            if (item.FindAllBuildCache(2, cell, NodeCache(ScopeElement)) is { Length: > 0 } cells)
+            {
+                try { cells.GetElement(0).SetFocus(); } catch (Exception) { }
+                place = FocusSoon(item, holder);
+            }
+            if (takes || place != "elsewhere" || GetForegroundWindow() != hwnd) return place;
+            try { item.SetFocus(); } catch (Exception) { }
             return FocusSoon(item, holder);
         }
         catch (Exception) { return null; }
