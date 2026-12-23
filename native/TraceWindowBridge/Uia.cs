@@ -345,6 +345,38 @@ internal static partial class Program
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = args[0], selected });
     }
 
+    // Finds one item of a list by its exact name, also one a virtual list has not built yet, brings it into
+    // view and on request selects it. [6] the name, [7] show or select. No pointer; nothing is opened.
+    private static void FindItem(string[] args)
+    {
+        var (hwnd, pid) = UiaTarget(args, 8);
+        if (args[6].Length is 0 or > 1024 || args[6].Contains('\0') || args[7] is not ("show" or "select")) throw new BridgeException("invalid_arguments", "The item name or the operation exceeds its bound.");
+        var item = Uia(() =>
+        {
+            if (Exact(hwnd, pid, args).Element.GetCurrentPattern(10019) is not IUIAutomationItemContainerPattern list) throw NotServed("The element cannot look up its items.");
+            var found = list.FindItemByProperty(null, UiaName, args[6]) ?? throw new BridgeException("item_not_found", "The list holds no item with exactly this name.");
+            if (list.FindItemByProperty(found, UiaName, args[6]) is not null) throw new BridgeException("item_ambiguous", "The list holds this name more than once.");
+            return found;
+        });
+        GuardEnabled(hwnd, pid);
+        IUIAutomationSelectionItemPattern? choice = null;
+        UiaNode node;
+        try
+        {
+            // An item outside the built part offers only Realize; its other patterns exist after it.
+            if (item.GetCurrentPattern(10020) is IUIAutomationVirtualizedItemPattern far) far.Realize();
+            (item.GetCurrentPattern(10017) as IUIAutomationScrollItemPattern)?.ScrollIntoView();
+            if (args[7] == "select") { choice = item.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern; choice?.Select(); }
+            node = ReadNode(item.BuildUpdatedCache(NodeCache(ScopeElement)) ?? throw new InvalidOperationException());
+        }
+        catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for the item; the effect is unknown."); }
+        bool? selected = null;
+        try { if (choice is not null) selected = choice.CurrentIsSelected != 0; } catch (Exception) { }
+        if (args[7] == "select" && choice is null) selected = false;
+        Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern = "ItemContainerPattern", performed = true, operation = "finditem",
+            item = new { name = node.Name, controlType = node.Type, offscreen = node.IsOffscreen, selected } });
+    }
+
     // Whether the text lies in view inside its control. A browser works out the places of text only once it is
     // asked, so an empty first answer is asked again for a moment; text out of view stays empty or outside.
     private static bool Shown(IUIAutomationTextRange range, IUIAutomationElement control)
@@ -635,6 +667,13 @@ internal static partial class Program
     private interface IUIAutomationSelectionItemPattern { void Select(); void AddToSelection(); void RemoveFromSelection(); int CurrentIsSelected { get; } }
     [ComImport, Guid("b488300f-d015-4f19-9c29-bb595e3645ef"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationScrollItemPattern { void ScrollIntoView(); }
+    [ComImport, Guid("c690fdb2-27a8-423c-812d-429773c9084e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationItemContainerPattern
+    {
+        IUIAutomationElement? FindItemByProperty(IUIAutomationElement? startAfter, int property, [MarshalAs(UnmanagedType.Struct)] object value);
+    }
+    [ComImport, Guid("6ba3d7a6-04cf-4f11-8793-a8d1cde9969f"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationVirtualizedItemPattern { void Realize(); }
     [ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationExpandCollapsePattern { void Expand(); }
     [ComImport, Guid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

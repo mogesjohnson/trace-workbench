@@ -109,6 +109,14 @@ test('select, select_text and drag paths are bounded and tied to the observed co
   assert.throws(() => validateAction({ ...drag, path: [{ x: 100, y: 1 }] }, seen({})), { code: 'invalid_coordinates' });
 });
 
+test('find_item is bounded and tied to one observed enabled list', () => {
+  const seen = item => ({ bounds: { width: 100, height: 100 }, elements: [{ id: 'list', enabled: true, secondaryActions: [], controlType: 'List', ...item }] });
+  const find = { type: 'find_item', elementId: 'list', name: 'row 85' };
+  assert.equal(validateAction(find, seen({})).name, 'row 85'); assert.equal(validateAction({ ...find, select: true }, seen({ controlType: 'Tree' })).select, true);
+  for (const [item, code] of [[{ controlType: 'Button' }, 'unsupported_action'], [{ enabled: false }, 'unknown_element'], [{ id: 'other' }, 'unknown_element']]) assert.throws(() => validateAction(find, seen(item)), { code });
+  for (const bad of [{ ...find, name: '' }, { ...find, name: 'a\0' }, { ...find, name: 'x'.repeat(1025) }, { ...find, select: 'yes' }, { ...find, open: true }]) assert.throws(() => parseAction(bad), { code: 'invalid_action' });
+});
+
 // Live, a path of more than two points was refused: the contract allowed 30, the bridge's cover check four points in all.
 test('the bridge checks every point of the longest drag path for covering windows', async () => {
   const fs = require('node:fs'), path = require('node:path'), { LIMITS } = require('../src/computer/action-contract.cjs');

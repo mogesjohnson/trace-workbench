@@ -19,6 +19,7 @@ const ACCESSIBILITY_ACTIONS = Object.freeze(['expand', 'collapse', 'toggle', 'fo
 const FOCUS_TYPES = new Set(['Edit', 'Document', 'ComboBox']);
 // Not listed per element either: the control itself refuses, before any effect, when it cannot do it.
 const SELECT_TYPES = new Set(['ListItem', 'TabItem', 'TreeItem', 'DataItem', 'RadioButton']), SELECT_TEXT_TYPES = new Set(['Edit', 'Document', 'Text', 'ComboBox']);
+const CONTAINER_TYPES = new Set(['List', 'Tree', 'DataGrid', 'Table', 'ComboBox', 'Tab']);
 const offersAction = (element, name) => name === 'select' ? element.enabled !== false && SELECT_TYPES.has(element.controlType)
   : name === 'scroll_into_view' ? element.enabled !== false
   : name === 'focus' ? element.enabled !== false && FOCUS_TYPES.has(element.controlType)
@@ -28,7 +29,7 @@ const FIELDS = {
   activate: [], click: ['x', 'y', 'elementId', 'button', 'count', 'modifiers'], hover: ['x', 'y', 'elementId', 'ms'], type_text: ['text', 'expectedFocusElementId'], press_key: ['key'],
   scroll: ['x', 'y', 'deltaX', 'deltaY', 'placement'], drag: ['fromX', 'fromY', 'toX', 'toY', 'button', 'modifiers', 'path'],
   invoke: ['elementId'], set_value: ['elementId', 'value'],
-  accessibility_action: ['elementId', 'action'], select_text: ['elementId', 'text', 'occurrence'],
+  accessibility_action: ['elementId', 'action'], select_text: ['elementId', 'text', 'occurrence'], find_item: ['elementId', 'name', 'select'],
 };
 const reject = (code, message) => { throw Object.assign(new Error(message), { code, details: { outcome: 'not_dispatched' } }); };
 function normalizeKey(key) {
@@ -97,6 +98,10 @@ function parseAction(action) {
       text('elementId', LIMITS.elementId); text('text', LIMITS.findText);
       if (action.occurrence !== undefined && (!Number.isInteger(action.occurrence) || action.occurrence < 1 || action.occurrence > LIMITS.occurrence)) reject('invalid_action', 'occurrence counts from 1 to 100.');
       break;
+    case 'find_item':
+      text('elementId', LIMITS.elementId); text('name', LIMITS.findText);
+      if (action.select !== undefined && typeof action.select !== 'boolean') reject('invalid_action', 'select must be a boolean.');
+      break;
     case 'invoke': text('elementId', LIMITS.elementId); break;
     case 'accessibility_action':
       text('elementId', LIMITS.elementId);
@@ -130,6 +135,10 @@ function validateAction(action, observation) {
   if (action.type === 'select_text') {
     const matches = (observation.elements ?? []).filter(item => item.id === action.elementId);
     if (matches.length !== 1 || !SELECT_TEXT_TYPES.has(matches[0].controlType)) reject('unsupported_action', 'select_text needs one Edit, Document, Text or ComboBox control.');
+  }
+  if (action.type === 'find_item') {
+    const matches = (observation.elements ?? []).filter(item => item.id === action.elementId);
+    if (matches.length !== 1 || matches[0].enabled === false || !CONTAINER_TYPES.has(matches[0].controlType)) reject('unsupported_action', 'find_item needs the one enabled List, Tree, DataGrid, Table, ComboBox or Tab that holds the item.');
   }
   return checked;
 }
@@ -171,6 +180,7 @@ function actionSupport(observationTtlMs = 60000) {
         requiresObservedAction: true, focusControlTypes: [...FOCUS_TYPES], selectControlTypes: [...SELECT_TYPES], requiresSupervisor: true, fallback: false },
       select_text: { target: 'unique-observed-enabled-elementId', controlTypes: [...SELECT_TEXT_TYPES], maxLength: LIMITS.findText,
         maxOccurrence: LIMITS.occurrence, uniqueUnlessOccurrence: true, caseSensitive: true, requiresSupervisor: true, fallback: false },
+      find_item: { target: 'unique-observed-enabled-elementId', controlTypes: [...CONTAINER_TYPES], maxLength: LIMITS.findText, exactName: true, unique: true, requiresSupervisor: true, fallback: false },
       set_value: { target: 'enabled-elementId', minLength: 0, maxLength: LIMITS.text, nul: false },
     },
     observation: { defaultDepth: 8, minDepth: 1, maxDepth: 32, ttlMs: observationTtlMs,

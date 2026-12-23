@@ -185,11 +185,12 @@ function sequenceChange(action, before, fresh, last, cover) {
   const points = action.type === 'drag' ? [[action.fromX, action.fromY], ...(action.path ?? []).map(({ x, y }) => [x, y]), [action.toX, action.toY]] : action.x !== undefined ? [[action.x, action.y]] : [];
   if (points.length) {
     if (!sameRect(before.bounds, fresh.bounds)) return stop('sequence_window_moved', 'The window moved or changed size, so the position no longer fits.');
-    for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   }
   // An open menu takes the next click even beside it, so this holds for a click on a control too.
+  // Before the check of the control there: a menu over the point changes that as well, and the menu is the reason.
   const aimed = sequencePoints(action, fresh);
   if (aimed.length && popupsChanged(before, fresh, aimed)) return stop('sequence_popup_changed', 'A menu or popup opened, or closed over the target of the next step. Observe before using the pointer.');
+  for (const [x, y] of points) if (!same(elementAt(before, x, y), elementAt(fresh, x, y))) return stop('sequence_point_changed', 'Another control is now at this position.');
   // What lies on top at the place the pointer will go, read before the first input and again now. The
   // tree alone cannot tell: a menu drawn inside the window covers buttons that stay in the tree.
   if (cover?.before.every(Boolean) && cover.now) {
@@ -455,6 +456,11 @@ function createComputerController(options = {}) {
       }
       // Typed text the control does not show is unknown, but the act still returns the fresh
       // observation so the control can be read and the next action is authorized without another observe.
+      // The caller has never seen a far item, so its id in the fresh observation is named here.
+      if (nativeResult?.item) {
+        const { name, controlType } = nativeResult.item, now = (fresh.elements ?? []).filter(item => item.name === name && item.controlType === controlType && !item.offscreen);
+        if (now.length === 1) nativeResult = { ...nativeResult, item: { ...nativeResult.item, elementId: now[0].id } };
+      }
       const missing = checked.type === 'type_text' && nativeResult?.textDelivery?.status === 'missing' ? textShortfall(nativeResult.textDelivery, checked.text.length) : undefined;
       if (missing) nativeResult = (({ textDelivery, ...rest }) => rest)(nativeResult);
       await record(session, missing ? { type: 'action_unknown', actionId, errorCode: 'text_not_delivered', observationId: fresh.observationId }

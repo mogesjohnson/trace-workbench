@@ -60,10 +60,11 @@ const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWind
 const SAFE_READS = new Set(['tree', 'root', 'focus']);
 const ENGINE_FALLBACK = new Set(['uia_not_served', 'input_not_served', 'capture_blank', 'capture_failed']);
 // Refusals the bridge's pointer verbs give only before their first input event.
-const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked', 'text_not_found', 'text_ambiguous']);
+const REFUSED_BEFORE_POINTER = new Set(['foreground_not_target', 'target_occluded', 'invalid_coordinates', 'pointer_not_positioned', 'window_blocked', 'text_not_found', 'text_ambiguous', 'item_not_found', 'item_ambiguous']);
 // Named actions on one control that only the bridge does, with the receipt each must give.
 const ELEMENT_VERBS = Object.freeze({ setfocus: 'This control cannot take the focus through UI Automation. Click it instead.', select: 'This control cannot be selected through UI Automation. Click it instead.',
-  reveal: 'This control cannot scroll itself into view. Use scroll instead.', selecttext: 'This control does not offer its text for selection. Drag over the text instead.' });
+  reveal: 'This control cannot scroll itself into view. Use scroll instead.', selecttext: 'This control does not offer its text for selection. Drag over the text instead.',
+  finditem: 'This list cannot look up its items through UI Automation. Scroll it and observe instead.' });
 const NAMED_VERBS = Object.freeze({ focus: 'setfocus', select: 'select', scroll_into_view: 'reveal' });
 
 class BackendError extends Error {
@@ -983,7 +984,7 @@ class WinappBackend {
     const pointerClick = action.type === 'click' && ((action.button ?? 'left') !== 'left' || (action.count ?? 1) !== 1 || action.modifiers !== undefined) || action.type === 'hover';
     const gesture = [...(action.modifiers ?? []), action.button ?? 'left'].join('+');
     const pointWheel = action.type === 'scroll' && action.placement === 'point';
-    if (['accessibility_action', 'select_text'].includes(action.type) && !this.supervisor?.ready) fail('supervision_required', 'Named UIA actions require native supervision.', { outcome: 'not_dispatched' });
+    if (['accessibility_action', 'select_text', 'find_item'].includes(action.type) && !this.supervisor?.ready) fail('supervision_required', 'Named UIA actions require native supervision.', { outcome: 'not_dispatched' });
     if ((pointerClick || pointWheel || (action.type === 'drag' && (gesture !== 'left' || action.path))) && !this.supervisor?.ready) fail('supervision_required', 'Extended pointer input requires declared-input native supervision.', { outcome: 'not_dispatched' });
     // The controller has just run the guard; the bounds receipt after this read re-proves identity.
     // Reinspect at the server-retained depth and scope so deeply or narrowly observed controls remain targetable.
@@ -1087,6 +1088,11 @@ class WinappBackend {
         if (old.length !== 1 || current.length !== 1 || old[0].automationId !== current[0].automationId || old[0].className !== current[0].className) fail('stale_element', 'The control holding the text changed. Observe again.');
         positional = [choose(action.elementId)]; transport = 'exact-uia-pattern'; verb = 'selecttext'; break;
       }
+      case 'find_item': {
+        const old = observation.elements.filter(item => item.id === action.elementId), current = fresh.elements.filter(item => item.id === action.elementId);
+        if (old.length !== 1 || current.length !== 1 || old[0].automationId !== current[0].automationId || old[0].className !== current[0].className) fail('stale_element', 'The list changed. Observe again.');
+        positional = [choose(action.elementId)]; transport = 'exact-uia-pattern'; verb = 'finditem'; break;
+      }
       case 'set_value': {
         positional = [choose(action.elementId), action.value];
         if (await this.fileDialogNameBox(window, signal, fresh.elements.find(element => element.id === action.elementId)))
@@ -1153,7 +1159,7 @@ class WinappBackend {
     try {
       const target = action.type === 'invoke' || action.type === 'set_value' || Object.hasOwn(ELEMENT_VERBS, verb) ? fresh.elements.find(element => element.id === action.elementId) : null;
       if (target && target.name.length <= 1024 && !target.name.includes('\0')) {
-        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name, ...(verb === 'selecttext' ? [action.text, String(action.occurrence ?? 0)] : [])])
+        result = verb !== 'set-value' ? await this.served(verb, window, signal, [target.id, target.controlType, target.name, ...(verb === 'selecttext' ? [action.text, String(action.occurrence ?? 0)] : verb === 'finditem' ? [action.name, action.select ? 'select' : 'show'] : [])])
           : await this.served('value', window, signal, [target.id, target.controlType, target.name, action.value]);
         if (action.type === 'set_value' && result && (result.performed !== true || result.operation !== 'value')) fail('invalid_native_response', 'Value receipt did not confirm the write.', { outcome: 'unknown' });
       }
@@ -1189,7 +1195,7 @@ class WinappBackend {
     // A shortfall (status missing) is returned, not thrown: the controller still refreshes the
     // observation, then reports the act as unknown with text_not_delivered.
     return { performed: true, type: action.type, engine: pointerArgs || typedByBridge ? 'public-win32-sendinput' : invokedByBridge ? 'public-uia' : 'winapp', version: pointerArgs || invokedByBridge || typedByBridge ? 1 : pin.version, ...(transport ? { transport } : {}), preparation: progress.preparation, native: result,
-      ...(textDelivery ? { textDelivery } : {}) };
+      ...(textDelivery ? { textDelivery } : {}), ...(verb === 'finditem' && result.item ? { item: result.item } : {}) };
   }
   // The focused control's text, or undefined when it cannot be read exactly (no TextPattern, a
   // password field, truncated at the read bound, or a control that changed).

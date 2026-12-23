@@ -44,6 +44,8 @@ const actionSchema = z.union([
   }),
   z.strictObject({ type: z.literal('select_text'), elementId, text: z.string().min(1).max(LIMITS.findText).regex(/^[^\0]*$/),
     occurrence: z.number().int().min(1).max(LIMITS.occurrence).optional().describe('Which match, from 1; needed when the text occurs more than once.') }),
+  z.strictObject({ type: z.literal('find_item'), elementId, name: z.string().min(1).max(LIMITS.findText).regex(/^[^\0]*$/).describe('Exact item name, as the list shows it.'),
+    select: z.boolean().optional().describe('Also select the item; it is not opened.') }).describe('Brings one item of a List, Tree, DataGrid, Table, ComboBox or Tab into view by name, also one that is not in the observation because the list is long. elementId is the list.'),
   z.strictObject({ type: z.literal("invoke"), elementId }),
   z.strictObject({ type: z.literal('accessibility_action'), elementId, action: z.enum(ACCESSIBILITY_ACTIONS).describe('expand|collapse|toggle as listed in secondaryActions; focus for any enabled Edit, Document or ComboBox; select for a ListItem, TabItem, TreeItem, DataItem or RadioButton (does not open it); scroll_into_view for any control that offers it. None uses the pointer.') }),
   z.strictObject({ type: z.literal("set_value"), elementId, value: z.string().max(LIMITS.text).regex(/^[^\0]*$/).describe('0–8192 UTF-16 code units without NUL; empty clears the value.') }),

@@ -116,6 +116,12 @@ for (const [name, [was, now, step, stops]] of Object.entries(popupCases)) test(`
   const c = await setup(t, { after: n => popups(...(n ? now : was)) }), result = await c.act(click('a'), [step]);
   assert.equal(result.error?.code, stops ? 'sequence_popup_changed' : undefined); assert.equal(c.sent.length, stops ? 1 : 2);
 });
+// Explorer's New menu lies over the first file and is in the tree too: the menu is the reason to name.
+test('a menu over the target whose items are in the tree is reported as a menu', async t => {
+  const c = await setup(t, { after: n => n ? { ...popups(popup('m', 30, 'menu')), elements: [button('a', 0), button('menu', 30), button('c', 60)] } : popups() });
+  const result = await c.act(click('a'), [at]);
+  assert.equal(result.error.code, 'sequence_popup_changed'); assert.equal(c.sent.length, 1);
+});
 test('a shortened popup list cannot clear a step', async t => {
   const c = await setup(t, { after: n => ({ relatedWindows: { available: true, truncated: true, windows: n ? [] : [popup('t', 150, 'tooltip')] } }) });
   assert.equal((await c.act(click('a'), [at])).error.code, 'sequence_popup_changed');

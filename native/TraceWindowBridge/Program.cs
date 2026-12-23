@@ -15,7 +15,7 @@ internal static partial class Program
     // Resident mode for the supervisor: one JSON argument array per line in, one receipt per line out.
     // Each verb keeps the guards of a single run. The supervisor declares keys and buttons before input
     // and balances them after the receipt; release and package activation keep a process of their own. End of input ends the process.
-    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "value", "click", "wheel", "drag", "keys"];
+    private static readonly HashSet<string> ServedVerbs = ["identity", "identities", "bounds", "activate", "document", "capture", "related", "hit", "at", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "finditem", "value", "click", "wheel", "drag", "keys"];
     private static int Serve()
     {
         SetProcessDpiAwarenessContext(new nint(-4));
@@ -79,6 +79,7 @@ internal static partial class Program
             if (args.Length > 0 && args[0] == "setfocus") { FocusElement(args); return 0; }
             if (args.Length > 0 && args[0] is "select" or "reveal") { SelectOrReveal(args); return 0; }
             if (args.Length > 0 && args[0] == "selecttext") { SelectText(args); return 0; }
+            if (args.Length > 0 && args[0] == "finditem") { FindItem(args); return 0; }
             if (args.Length > 0 && args[0] == "document") { ReadDocument(args); return 0; }
             if (args.Length > 0 && args[0] is "click" or "wheel" or "drag") { Pointer(args); return 0; }
             if (args.Length > 0 && args[0] == "keys") { TypeKeys(args); return 0; }
