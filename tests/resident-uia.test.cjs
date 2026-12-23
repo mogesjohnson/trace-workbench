@@ -281,3 +281,26 @@ test('a look while the browser still loads waits for the new page once per load 
   assert.deepEqual(await look([[busy, doc('c')]]), ['c', true, 1], 'and only once per load');
   assert.deepEqual(await look([[undefined, doc('c')]]), ['c', false, 1], 'no reload button, no claim');
 });
+
+test('Firefox: the stop button says a page is loading, and only the page in front counts', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
+  const doc = (name, more) => ({ selector: name, name, type: 'Document', value: `http://x/${name}`, ...rect, children: [{ selector: `${name}-text`, type: 'Text', ...rect }], ...more });
+  const bar = (id, ...pages) => [{ selector: 'bar', type: 'ToolBar', ...rect, children: [{ selector: 'load', type: 'Button', automationId: id, ...rect }] }, ...pages];
+  const idle = (...pages) => bar('reload-button', ...pages), busy = (...pages) => bar('stop-button', ...pages);
+  const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } }); let queue = [], reads = 0;
+  backend.served = async verb => { if (verb !== 'tree') return null; reads++; const children = queue.length > 1 ? queue.shift() : queue[0];
+    return { windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'MozillaWindowClass', ...rect, children }] }] }; };
+  const look = async (...answers) => { queue = answers; reads = 0; const got = await backend.inspect(window, undefined, 32, { awaitPage: true }); return [got.elements.some(e => e.id === 'b-text'), got.pageLoading === true, reads]; };
+  assert.deepEqual(await look(idle(doc('a', { children: [] })), idle(doc('a', { name: '' })), idle(doc('a'))), [false, false, 3], 'the first look waits for the content of the page');
+  assert.deepEqual(await look(busy(doc('a')), busy(doc('a')), idle(doc('b'))), [true, false, 3], 'the page before is not returned when the new one comes in time');
+  const back = { selector: 'panel', type: 'Pane', ...rect, isOffscreen: true, children: [doc('b')] };
+  assert.equal((await look(idle(back, doc('c'))))[0], false, 'nor is what is still marked on screen inside it');
+  await look(idle(doc('b')));
+  assert.deepEqual((await look(busy(back, doc('blank', { children: [] })), busy(back, doc('c')))).slice(1), [true, 2], 'a tab in the background is not the page');
+  const slow = await look(busy(doc('c'), back), busy(doc('c'), back));
+  assert.deepEqual([slow[1], slow[2]], [true, 1], 'content of the load is not waited for again');
+  await look(idle(doc('c')));
+  const late = await look(busy(doc('c')));
+  assert.ok(late[1] && late[2] > 3, 'a slow answer is waited for, bounded, then reported');
+  assert.deepEqual((await look(busy(doc('c')))).slice(1), [true, 1], 'and only once per load');
+});

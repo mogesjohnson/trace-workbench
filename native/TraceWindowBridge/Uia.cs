@@ -311,6 +311,7 @@ internal static partial class Program
         var (pattern, call) = Uia<(string, Action)>(() =>
         {
             var match = Exact(hwnd, pid, args);
+            RefuseUnheard(match.Element);
             object? Pattern(int id) => match.Element.GetCurrentPattern(id);
             if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
             if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
@@ -338,6 +339,20 @@ internal static partial class Program
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], performed = true, operation = "setfocus" });
     }
 
+    // Firefox marks a row of a web page's <select> list through UI Automation but never sends the page its
+    // change event, and a click on the row that is marked then sends none either. Such a row needs the
+    // pointer. A list the page built itself would work but looks the same here (role, states and patterns were
+    // compared), so it is refused too. Radio buttons and the list of a combo box are left alone.
+    private static void RefuseUnheard(IUIAutomationElement element)
+    {
+        const int ControlType = 30003, FrameworkId = 30024, AriaRole = 30101, ListItem = 50007, ComboBox = 50003;
+        if (element.GetCurrentPropertyValue(ControlType) is not ListItem || element.GetCurrentPropertyValue(FrameworkId) is not "Gecko" || element.GetCurrentPropertyValue(AriaRole) is not "option") return;
+        var walker = Automation.RawViewWalker;
+        IUIAutomationElement? above = element;
+        for (var i = 0; i < 3 && (above = walker.GetParentElement(above)) is not null; i++) if (above.GetCurrentPropertyValue(ControlType) is ComboBox) return;
+        throw new BridgeException("page_not_told", "In Firefox a page may not notice a row picked this way, so nothing was done. Click the row instead (scroll_into_view first if it is off screen).");
+    }
+
     // Selects one observed item without opening it, or lets it scroll itself into view. No pointer.
     private static void SelectOrReveal(string[] args)
     {
@@ -348,6 +363,7 @@ internal static partial class Program
         var call = Uia<Action>(() =>
         {
             var element = source = Exact(hwnd, pid, args).Element;
+            if (select) RefuseUnheard(element);
             if (select) return (item = element.GetCurrentPattern(10010) as IUIAutomationSelectionItemPattern) is { } choice ? choice.Select : throw NotServed("The element cannot be selected.");
             return element.GetCurrentPattern(10017) is IUIAutomationScrollItemPattern scroll ? scroll.ScrollIntoView : throw NotServed("The element cannot scroll into view.");
         });
@@ -695,7 +711,7 @@ internal static partial class Program
     {
         void SetFocus(); void GetRuntimeId(); void FindFirst(); void FindAll(); void FindFirstBuildCache();
         IUIAutomationElementArray? FindAllBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest request);
-        IUIAutomationElement? BuildUpdatedCache(IUIAutomationCacheRequest request); void GetCurrentPropertyValue(); void GetCurrentPropertyValueEx();
+        IUIAutomationElement? BuildUpdatedCache(IUIAutomationCacheRequest request); [return: MarshalAs(UnmanagedType.Struct)] object? GetCurrentPropertyValue(int propertyId); void GetCurrentPropertyValueEx();
         [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValue(int property);
         [return: MarshalAs(UnmanagedType.Struct)] object? GetCachedPropertyValueEx(int property, int ignoreDefault);
         void GetCurrentPatternAs(); void GetCachedPatternAs();
