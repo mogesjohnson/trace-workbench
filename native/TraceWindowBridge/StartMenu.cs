@@ -10,11 +10,17 @@ internal static partial class Program
 {
     private static readonly Regex PackagedId = new(@"^[A-Za-z0-9.-]{3,50}_[a-z0-9]{13}![A-Za-z][A-Za-z0-9.-]{0,63}$", RegexOptions.CultureInvariant);
 
+    // File Explorer's entry points to a shell folder ("::{...}"), not to a program. Its id is the same in every language,
+    // and its program is always the Windows folder's own explorer.exe.
+    private const string FileExplorerId = "Microsoft.Windows.Explorer";
+    private static string? StartMenuTarget(string id, string? target) => id == FileExplorerId && (string.IsNullOrEmpty(target) || target.StartsWith("::{", StringComparison.Ordinal))
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe") : target;
+
     private static string StartMenuKind(string id, string? target, string? arguments, Func<string, bool?> windowed, out string? executable)
     {
         executable = null;
         if (PackagedId.IsMatch(id)) return "store";
-        var path = RegisteredExecutable(target);
+        var path = RegisteredExecutable(StartMenuTarget(id, target));
         if (path is null) return "other";
         if (!string.IsNullOrWhiteSpace(arguments)) return "arguments";
         var kind = windowed(path);
@@ -43,6 +49,8 @@ internal static partial class Program
             || StartMenuKind("x", "C:\\Trace fixture\\app.exe", null, console, out exe) != "console" || exe is not null
             || StartMenuKind("x", "C:\\Trace fixture\\app.exe", null, missing, out exe) != "other" || exe is not null
             || StartMenuKind("x", "\\\\server\\app.exe", null, gui, out exe) != "other" || exe is not null
+            || StartMenuKind(FileExplorerId, "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", null, gui, out exe) != "program" || exe is null || !exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)
+            || StartMenuKind("Trace.Fixture.Other", "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", null, gui, out exe) != "other" || exe is not null
             || StartMenuKind("Trace.Fixture_8wekyb3d8bbwe!App", null, null, gui, out exe) != "store" || exe is not null)
             throw new BridgeException("selftest_failed", "Start menu entries were not told apart without the shell or a launch.");
     }
