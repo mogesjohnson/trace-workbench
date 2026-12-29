@@ -114,6 +114,18 @@ test('a page is reported with its headings, and read * gives the text on screen'
   assert.deepEqual([long.steps[0].text.length, long.steps[0].cut, long.headings], [6000, true, undefined]);
 });
 
+test('read * of a dialog gives its title and its controls with their state', async () => {
+  const bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1' }), dialog = [bar, item('x', 'Close', 'Button', { parentNodeId: 'n1' }), item('t', 'Source', 'Text'),
+    item('l', 'Local', 'RadioButton', { selected: true }), item('r', 'Network', 'RadioButton'), item('m', 'Machine', 'Edit', { enabled: false, value: '' }), item('c', 'Cancel')];
+  const [step] = (await run(fake({ screens: [dialog] }), [{ read: '*' }])).steps;
+  assert.deepEqual([step.title, step.text], ['Test', 'Source']);
+  assert.deepEqual(step.controls, [{ name: 'Local', controlType: 'RadioButton', selected: true }, { name: 'Network', controlType: 'RadioButton' },
+    { name: 'Machine', controlType: 'Edit', value: '', enabled: false }, { name: 'Cancel', controlType: 'Button' }]);
+  assert.equal((await run(fake({ screens: [dialog], processName: 'firefox' }), [{ read: '*' }])).steps[0].controls, undefined);
+  const many = Array.from({ length: 30 }, (_, at) => item('b' + at, 'Key ' + at));
+  assert.deepEqual((await run(fake({ screens: [[...many, item('k', 'Loop', 'CheckBox', { toggleState: 'on' })]] }), [{ read: '*' }])).steps[0].controls, [{ name: 'Loop', controlType: 'CheckBox', toggleState: 'on' }]);
+});
+
 test('a wait for words a finished page does not have ends early and brings the text of the page', async () => {
   const words = [item('h', 'Serendipity', 'Text', { heading: true }), item('t', 'Horace Walpole made the word.', 'Text')];
   const go = async (look, processName = 'firefox') => {

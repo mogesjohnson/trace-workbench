@@ -148,10 +148,11 @@ function elementDiff(before = [], after = []) {
   for (const [id, item] of now) {
     const prior = old.get(id);
     if (!prior) { added.push({ id, name: short(item.name), controlType: item.controlType }); continue; }
-    const fields = ['name', 'enabled', 'offscreen', 'toggleState', 'expandState'].filter(key => prior[key] !== item[key]);
+    const fields = ['name', 'enabled', 'offscreen', 'toggleState', 'expandState', 'selected'].filter(key => prior[key] !== item[key]);
     if (!sameRect(prior.bounds, item.bounds)) fields.push('bounds');
     if (fields.length) changed.push({ id, fields, ...(fields.includes('name') ? { name: short(item.name) } : {}),
-      ...(fields.includes('toggleState') ? { toggleState: item.toggleState } : {}), ...(fields.includes('expandState') ? { expandState: item.expandState } : {}) });
+      ...(fields.includes('toggleState') ? { toggleState: item.toggleState } : {}), ...(fields.includes('expandState') ? { expandState: item.expandState } : {}),
+      ...(fields.includes('selected') ? { selected: item.selected === true } : {}) });
   }
   for (const id of old.keys()) if (!now.has(id)) removed.push(id);
   const truncated = added.length > DIFF_LIMIT || removed.length > DIFF_LIMIT || changed.length > DIFF_LIMIT;

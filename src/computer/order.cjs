@@ -5,10 +5,11 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, retries: 2, names: 30, reads: 10, headings: 10, pageText: 6000 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
+const STATEFUL = new Set(['CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Slider', 'Spinner']);
 const FIELDS = new Set(['Edit', 'Document', 'ComboBox']);
 const KEEP_OUT = new Set(['windowsterminal', 'openconsole', 'conhost', 'cmd', 'powershell', 'pwsh', 'claude', 'wsl', 'mintty']);
 const BROWSERS = new Set(['firefox', 'chrome', 'msedge', 'brave', 'opera', 'vivaldi']);
@@ -44,7 +45,16 @@ function shownValue(item, elements) {
 function described(item, elements) {
   const value = shownValue(item, elements);
   return { name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(value === undefined ? {} : { value: String(value).slice(0, 2000) }),
-    ...(item.toggleState === undefined ? {} : { toggleState: item.toggleState }) };
+    ...(item.toggleState === undefined ? {} : { toggleState: item.toggleState }), ...(item.selected ? { selected: true } : {}), ...(item.enabled === false ? { enabled: false } : {}) };
+}
+// What a dialog offers is mostly in its controls, not in its text. Pages have hundreds, so a browser gets text only.
+// The frame's own buttons say nothing; the buttons of a window full of them (Calculator) are in the answer's names.
+function shownControls(elements) {
+  const parents = new Map((elements ?? []).filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item]));
+  const shown = once((elements ?? []).filter(item => visible(item) && item.name && parents.get(item.parentNodeId)?.controlType !== 'TitleBar'));
+  const states = shown.filter(item => STATEFUL.has(item.controlType)), all = shown.filter(item => STATEFUL.has(item.controlType) || item.controlType === 'Button');
+  const listed = (all.length <= ORDER_LIMITS.controls ? all : states.slice(0, ORDER_LIMITS.controls)).map(item => described(item, elements));
+  return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.slice(0, 200) }) } : {};
 }
 // Pages mark their headings, so a page can be told apart and quoted without a further look.
 function headings(elements) {
@@ -172,7 +182,11 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
       for (const action of [{ type: 'press_key', key: 'ctrl+t' }, { type: 'type_text', text: value }, { type: 'press_key', key: 'delete' }, { type: 'press_key', key: 'enter' }]) { await settle(); await act(action); }
       return settle();
     }
-    if (verb === 'read' && value === '*') { await settle(); return shownText((await observe(true)).elements); }
+    if (verb === 'read' && value === '*') {
+      await settle();
+      const { elements } = await observe(true);
+      return { title: String(window.title ?? '').slice(0, 200), ...shownText(elements), ...(BROWSERS.has(program(window)) ? {} : shownControls(elements)) };
+    }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
     if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements),

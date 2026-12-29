@@ -47,6 +47,7 @@ function elementItem(element) {
   if (['on', 'off', 'indeterminate'].includes(element.toggleState)) secondaryActions.push('toggle');
   if (['on', 'off', 'indeterminate'].includes(element.toggleState)) item.toggleState = element.toggleState;
   if (['expanded', 'collapsed'].includes(element.expandState)) item.expandState = element.expandState;
+  if (element.selected === true) item.selected = true;
   item.secondaryActions = item.enabled ? secondaryActions : [];
   if ([element.x, element.y, element.width, element.height].every(Number.isFinite) && element.width > 0 && element.height > 0) item.bounds = bounds(element);
   return item;

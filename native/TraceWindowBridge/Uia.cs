@@ -26,7 +26,7 @@ internal static partial class Program
     };
     private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaProcessId = 30002, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
         UiaPassword = 30019, UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
-        ExpandState = 30070, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, UiaAriaRole = 30101, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
+        ExpandState = 30070, IsSelected = 30079, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, UiaAriaRole = 30101, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
     private const int MaxUiaNodes = 60000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
     private static readonly JsonSerializerOptions UiaJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         MaxDepth = 256, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -45,6 +45,7 @@ internal static partial class Program
         public string? ClassName { get; set; }
         public string? Value { get; set; }
         public string? ToggleState { get; set; }
+        public bool? Selected { get; set; }
         public string? ExpandState { get; set; }
         public bool? Heading { get; set; }
         public bool IsEnabled { get; set; }
@@ -75,7 +76,7 @@ internal static partial class Program
         return request;
     }
     private static IUIAutomationCacheRequest NodeCache(int scope) => UiaCache(scope, UiaRuntimeId, UiaBounds, UiaControlType, UiaName, UiaEnabled, UiaAutomationId, UiaClassName,
-        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, ToggleState, UiaAriaRole);
+        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, IsSelected, ToggleState, UiaAriaRole);
 
     private static string? Filled(string? value) => string.IsNullOrEmpty(value) ? null : value;
     private static string? SelectorName(string? value)
@@ -105,6 +106,8 @@ internal static partial class Program
         if (Has(HasExpand)) node.ExpandState = element.GetCachedPropertyValue(ExpandState) switch { 0 => "collapsed", 1 => "expanded", _ => null };
         // The level is left out: Firefox does not report it.
         if (element.GetCachedPropertyValue(UiaAriaRole) is "heading") node.Heading = true;
+        // Only said when true, so an observation does not grow with every row that is not chosen.
+        if (Has(HasSelectionItem) && element.GetCachedPropertyValue(IsSelected) is true) node.Selected = true;
         node.IsInvokable = node.ToggleState is not null || node.ExpandState is not null || Has(HasInvoke) || Has(HasSelectionItem);
         if (element.GetCachedPropertyValue(UiaRuntimeId) is int[] runtimeId) node.Selector = node.Slug = SelectorOf(node.Type, node.AutomationId, node.Name, runtimeId);
         return node;
@@ -243,7 +246,7 @@ internal static partial class Program
     private static UiaNode Copy(UiaNode node, List<UiaNode>? children) => new()
     {
         Element = node.Element, Selector = node.Selector, Type = node.Type, Name = node.Name, AutomationId = node.AutomationId, ClassName = node.ClassName, Value = node.Value,
-        ToggleState = node.ToggleState, ExpandState = node.ExpandState, Heading = node.Heading, IsEnabled = node.IsEnabled, IsOffscreen = node.IsOffscreen, IsInvokable = node.IsInvokable,
+        ToggleState = node.ToggleState, Selected = node.Selected, ExpandState = node.ExpandState, Heading = node.Heading, IsEnabled = node.IsEnabled, IsOffscreen = node.IsOffscreen, IsInvokable = node.IsInvokable,
         X = node.X, Y = node.Y, Width = node.Width, Height = node.Height, Children = children,
     };
     // One element and what lies below it, down to `depth` levels.
