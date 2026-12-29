@@ -372,6 +372,10 @@ test('a row of an open drop-down list may be clicked inside its own popup, anyth
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row), 'clear');
   assert.equal(await run({ type: 'ListItem', name: 'French' }, row), 'target_occluded');
   assert.equal(await run({ type: 'MenuItem', name: 'Greek' }, row), 'target_occluded');
+  const item = { controlType: 'MenuItem', name: 'Page setup' };
+  assert.equal(await run({ type: 'MenuItem', name: 'Page setup' }, item), 'clear', 'an item of an open menu');
+  assert.equal(await run({ type: 'MenuItem', name: 'Exit' }, item), 'target_occluded');
+  assert.equal(await run({ type: 'Button', name: 'Page setup' }, item), 'target_occluded');
   assert.equal(await run({ type: 'List', name: 'English' }, row, point, { controlType: 'List', name: 'English' }), 'clear', 'Firefox names the list');
   assert.equal(await run({ type: 'List', name: 'Other' }, row, point, { controlType: 'List', name: 'English' }), 'target_occluded');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, null), 'target_occluded', 'a click by position');

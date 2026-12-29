@@ -296,7 +296,7 @@ internal static partial class Program
         var (button, modifiers) = Gesture(drag && args.Length >= 8 ? args[7] : "left");
         var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
-        // "in:<HWND>": the popup of an open drop-down list, in the same process, that the clicked row lies in.
+        // "in:<HWND>": the popup of an open drop-down list or menu, in the same process, that the clicked item lies in.
         nint popup = 0;
         if (!drag && args.Length == 8)
         {
@@ -309,7 +309,8 @@ internal static partial class Program
         {
             GuardEnabled(hwnd, pid);
             if (IsIconic(hwnd) || GetForegroundWindow() != hwnd) throw new BridgeException("foreground_not_target", "Pointer target must be foreground and restored.");
-            if (!GetWindowRect(hwnd, out var rect) || x < rect.Left || x >= rect.Right || y < rect.Top || y >= rect.Bottom)
+            // An item of an open menu may lie beyond the window's edge; its own popup bounds it then.
+            if (!GetWindowRect(popup == 0 ? hwnd : popup, out var rect) || x < rect.Left || x >= rect.Right || y < rect.Top || y >= rect.Bottom)
                 throw new BridgeException("invalid_coordinates", "Pointer must remain inside the exact target window.");
             if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
