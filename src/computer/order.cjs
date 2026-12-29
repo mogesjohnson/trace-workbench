@@ -143,7 +143,14 @@ function openMenu(elements, related) {
 function closeButton(elements) {
   const bars = new Set((elements ?? []).filter(item => item.controlType === 'TitleBar' && item.treeNodeId !== undefined).map(item => item.treeNodeId));
   const hits = once((elements ?? []).filter(item => visible(item) && item.enabled !== false && item.controlType === 'Button' && bars.has(item.parentNodeId) && (item.automationId === 'Close' || item.name === 'Close')));
-  return hits.length === 1 ? hits[0] : undefined;
+  if (hits.length) return hits.length === 1 ? hits[0] : undefined;
+  // File Explorer lists no title bar: its X sits on the window itself, in one row with Minimize and Maximize.
+  // Only there: a page's or a tab's "Close" is deeper, and a lone "Close" of a window's content has no such neighbours.
+  const root = (elements ?? []).find(item => item.controlType === 'Window' && item.treeNodeId !== undefined && item.parentNodeId == null);
+  const row = root ? once((elements ?? []).filter(item => visible(item) && item.controlType === 'Button' && item.parentNodeId === root.treeNodeId && item.bounds)) : [];
+  const own = row.filter(item => item.enabled !== false && item.name === 'Close' && ['Minimize', /^(Maximize|Restore)$/].every(name => row.some(other => (name.test ? name.test(other.name) : other.name === name)
+    && other.bounds.y === item.bounds.y && other.bounds.height === item.bounds.height && other.bounds.x < item.bounds.x)));
+  return own.length === 1 ? own[0] : undefined;
 }
 // Pages mark their headings, so a page can be told apart and quoted without a further look.
 function headings(elements) {

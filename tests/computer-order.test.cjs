@@ -133,6 +133,14 @@ test('read * says complete only when nothing is left out', async () => {
   assert.equal(await complete([...plainOne, item('l', 'Row', 'ListItem', { parentNodeId: 'n0' })]), undefined);
 });
 
+test('alt+f4 finds the X of a window without a title bar, never a Close elsewhere', async () => {
+  const at = (x, y = 0) => ({ bounds: { x, y, width: 70, height: 44 } }), root = item('w', 'Files', 'Window', { treeNodeId: 'n0', parentNodeId: null });
+  const min = item('a', 'Minimize', 'Button', { parentNodeId: 'n0', ...at(100) }), max = item('b', 'Maximize', 'Button', { parentNodeId: 'n0', ...at(170) });
+  const x = item('x', 'Close', 'Button', { parentNodeId: 'n0', ...at(240) }), inside = item('p', 'Close', 'Button', { parentNodeId: 'n5', ...at(240) });
+  const pressed = async elements => { const c = fake({ screens: [elements] }); await run(c, [{ key: 'alt+f4' }]); return c.log.filter(([verb]) => verb === 'click' || verb === 'press_key'); };
+  assert.deepEqual(await pressed([root, inside, min, max, x]), [['click', 'x']]);
+  for (const elements of [[root, min, max, inside], [root, x], [root, min, max, { ...x, ...at(240, 90) }]]) assert.deepEqual(await pressed(elements), [['press_key', 'alt+f4']]);
+});
 test('alt+f4 presses the X of the window and never sends the key when there is one', async () => {
   const bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1' }), x = item('x', 'Close', 'Button', { parentNodeId: 'n1' });
   const c = fake({ screens: [[bar, x, item('y', 'Close')]], acts: [{ outcome: 'target_closed_after_dispatch' }] });
