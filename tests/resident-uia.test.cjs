@@ -448,8 +448,8 @@ test('only the field value the bridge vouches for is passed on, never the engine
   const rect = { x: 0, y: 0, width: 100, height: 100 }, backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
   backend.served = async () => ({ windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'X', ...rect, children: [
     { selector: 'width', type: 'Edit', name: 'Width', value: '2304', fieldValue: '2304', ...rect }, { selector: 'empty', type: 'Edit', name: 'Empty', fieldValue: '', ...rect },
-    { selector: 'secret', type: 'Edit', name: 'Password', value: 'hunter2', ...rect }] }] }] });
+    { selector: 'zoom', type: 'ComboBox', name: 'Zoom', fieldValue: '', ...rect }, { selector: 'secret', type: 'Edit', name: 'Password', value: 'hunter2', ...rect }] }] }] });
   const { elements } = await backend.inspect({ id: '1234', processId: 7, processCreationTime: '1' }, undefined, 32);
   const held = id => elements.find(element => element.id === id).value;
-  assert.deepEqual([held('width'), held('empty'), held('secret')], ['2304', '', undefined]);
+  assert.deepEqual([held('width'), held('empty'), held('zoom'), held('secret')], ['2304', '', undefined, undefined]);
 });

@@ -42,7 +42,8 @@ function elementItem(element) {
   if (typeof element.className === 'string' && element.className) item.className = element.className;
   if (element.heading === true) item.heading = true;
   // Only the bridge gives this, and never for a password field; the engine's own `value` does not say what it came from.
-  if (typeof element.fieldValue === 'string') item.value = element.fieldValue;
+  // Only an empty text field says something; an empty drop-down list keeps its choice in its rows.
+  if (typeof element.fieldValue === 'string' && (element.fieldValue || element.type === 'Edit')) item.value = element.fieldValue;
   const secondaryActions = [];
   if (element.expandState === 'collapsed') secondaryActions.push('expand');
   if (element.expandState === 'expanded') secondaryActions.push('collapse');
