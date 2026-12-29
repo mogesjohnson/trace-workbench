@@ -221,7 +221,14 @@ test('read * says which menu is open and lists only its items', async () => {
   const up = drop.map(one => ({ ...one, bounds: { ...one.bounds, y: one.bounds.y - 140 } }));
   assert.deepEqual((await menu([...up, ...bar('expanded')])).items.map(one => one.name), ['Open...', 'Save as', 'Print...']);
   assert.equal(await menu(bar('expanded')), undefined);
-  // Closed, a submenu open as well, a right-click menu: nothing is claimed.
+  // A submenu lies beside its entry, on either side; the name is the way there. Its own submenu goes on from it.
+  const opened = [drop[1], { ...drop[0], expandState: 'expanded' }, drop[2], ...bar('expanded')];
+  const right = [entry('PNG', 339, 192, 153, 35), entry('Other', 339, 227, 153, 35, { expandState: 'collapsed' })];
+  assert.deepEqual(await menu([...right, ...opened]), { name: 'File > Save as', items: [{ name: 'PNG' }, { name: 'Other', submenu: true }] });
+  assert.equal((await menu([...right.map(one => ({ ...one, bounds: { ...one.bounds, x: 89 - 153 } })), ...opened])).name, 'File > Save as');
+  assert.deepEqual(await menu([entry('TIFF', 492, 230, 100, 35), right[0], { ...right[1], expandState: 'expanded' }, ...opened]), { name: 'File > Save as > Other', items: [{ name: 'TIFF' }] });
+  assert.equal(await menu([...right.map(one => ({ ...one, bounds: { ...one.bounds, x: 700 } })), ...opened]), undefined);
+  // Closed, a submenu whose items are not there yet, a right-click menu: nothing is claimed.
   assert.equal(await menu([...drop, ...bar('collapsed')]), undefined);
   assert.equal(await menu([{ ...drop[0], expandState: 'expanded' }, ...drop.slice(1), ...bar('expanded')]), undefined);
   assert.equal(await menu(drop.map(one => ({ ...one, expandState: undefined }))), undefined);

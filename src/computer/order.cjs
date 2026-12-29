@@ -80,20 +80,46 @@ function openDialog(elements, { offscreenOmitted = 0, offscreenUnder = {}, hiera
 }
 // An open menu hides what is behind it, and its items come mixed with the menu bar and the title bar's own "System".
 // Its entry is the one "expanded" menu item; what it dropped is the longest column (same left edge, same width) under
-// it, or above it at the screen's lower edge. A submenu (two expanded) or a right-click menu (none): nothing is claimed.
+// it, or above it at the screen's lower edge. With a submenu open several are expanded: each one's column lies right
+// beside it, the last column is the open submenu, and name is the way there. A right-click menu (none): nothing is claimed.
+function submenu(items, open) {
+  const columns = new Map(), path = [];
+  for (const item of items) if (item.name?.trim()) { const key = `${item.bounds.x} ${item.bounds.width}`; columns.set(key, [...(columns.get(key) ?? []), item]); }
+  const all = [...columns.values()], home = item => all.find(column => column.includes(item)), used = new Set(), near = (a, b) => Math.abs(a - b) <= 16;
+  const beside = ({ bounds: b }) => all.filter(column => { const c = column[0].bounds, rows = column.map(item => item.bounds.y);
+    return !used.has(column) && (near(c.x, b.x + b.width) || near(c.x + c.width, b.x)) && Math.min(...rows) <= b.y + b.height && Math.max(...rows) + c.height >= b.y; });
+  // The menu bar's entry is the expanded one with no other expanded one above it, to its left or in line with it.
+  const tops = open.filter(item => home(item) && !open.some(other => other !== item && other.bounds.y + other.bounds.height <= item.bounds.y + 2 && other.bounds.x <= item.bounds.x + item.bounds.width));
+  if (tops.length !== 1) return undefined;
+  let [at] = tops, column = all.filter(one => one !== home(at) && one.some(item => open.includes(item)))
+    .sort((a, b) => Math.abs(a[0].bounds.x - at.bounds.x) - Math.abs(b[0].bounds.x - at.bounds.x))[0];
+  used.add(home(at)); path.push(at);
+  while (column) {
+    used.add(column);
+    const next = column.filter(item => open.includes(item));
+    if (!next.length) return path.length === open.length ? { path, column } : undefined;
+    if (next.length > 1) return undefined;
+    [at] = next; path.push(at);
+    const found = beside(at); if (found.length !== 1) return undefined;
+    [column] = found;
+  }
+  return undefined;
+}
 function openMenu(elements) {
   const items = once((elements ?? []).filter(item => item.controlType === 'MenuItem' && item.bounds && visible(item)));
   const open = items.filter(item => item.expandState === 'expanded');
-  if (open.length !== 1 || !open[0].name?.trim()) return undefined;
+  if (!open.length || open.some(item => !item.name?.trim())) return undefined;
+  const deeper = open.length > 1 ? submenu(items, open) : undefined;
+  if (open.length > 1 && !deeper) return undefined;
   const { y, height } = open[0].bounds, below = new Map(), above = new Map();
   for (const item of items) {
     const at = item.bounds, side = at.y >= y + height - 2 ? below : at.y + at.height <= y + 2 ? above : undefined, column = `${at.x} ${at.width}`;
     if (side && item.name?.trim()) side.set(column, [...(side.get(column) ?? []), item]);
   }
   const longest = side => [...side.values()].sort((a, b) => b.length - a.length)[0] ?? [];
-  const under = longest(below), over = longest(above), column = under.length ? under : over.length > 1 ? over : [];
+  const under = longest(below), over = longest(above), column = deeper?.column ?? (under.length ? under : over.length > 1 ? over : []);
   if (!column.length) return undefined;
-  return { name: open[0].name.slice(0, 200), items: [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
+  return { name: (deeper?.path ?? open).map(item => item.name).join(' > ').slice(0, 200), items: [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
     .map(item => ({ name: item.name.slice(0, 200), ...(item.enabled === false ? { enabled: false } : {}), ...(item.toggleState === 'on' ? { toggleState: 'on' } : {}), ...(item.expandState === 'collapsed' ? { submenu: true } : {}) })) };
 }
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
