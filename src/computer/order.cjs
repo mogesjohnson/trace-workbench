@@ -62,16 +62,21 @@ function allShown(elements, { truncated, offscreenOmitted } = {}) {
   const list = elements ?? [], byNode = new Map(list.filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item])), parents = new Set(list.map(item => item.parentNodeId));
   const framed = item => { for (let at = item, turn = 0; at && turn < 50; at = byNode.get(at.parentNodeId), turn += 1) if (at.controlType === 'TitleBar') return true; return false; };
   const inside = list.filter(item => visible(item) && !framed(item) && !(item.treeNodeId !== undefined && parents.has(item.treeNodeId) && !USABLE.has(item.controlType)));
-  return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && inside.length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && !(item.value?.length > 200) && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
+  return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && !shownText(list).cut && inside.filter(item => item.controlType !== 'Text').length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && !(item.value?.length > 200) && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
 }
 // A WinUI dialog is no window of its own: it is a named Popup with buttons in the program's window. While one is
 // open the controls behind it are out of reach, and listed with it they pass for its own. Two of them: no choice.
-function openDialog(elements) {
-  const list = elements ?? [], byNode = new Map(list.filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item]));
+// `accessibility` then says what was cut or left out in the dialog alone; what has no known place counts as in it.
+function openDialog(elements, { offscreenOmitted = 0, offscreenUnder = {}, hierarchy = [] } = {}) {
+  const list = elements ?? [], bare = hierarchy.map(node => ({ ...node, treeNodeId: node.nodeId }));
+  const byNode = new Map([...list, ...bare].filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item]));
   const within = (item, root) => { for (let at = byNode.get(item.parentNodeId), turn = 0; at && turn < 50; at = byNode.get(at.parentNodeId), turn += 1) if (at === root) return true; return false; };
   const hits = list.filter(item => item.controlType === 'Window' && item.className === 'Popup' && item.treeNodeId !== undefined && byNode.has(item.parentNodeId) && visible(item) && item.name?.trim() && item.name !== 'Popup')
-    .map(root => ({ name: root.name, elements: list.filter(item => within(item, root)) })).filter(hit => hit.elements.some(item => visible(item) && item.controlType === 'Button'));
-  return hits.length === 1 ? hits[0] : undefined;
+    .map(root => ({ root, name: root.name, elements: list.filter(item => within(item, root)) })).filter(hit => hit.elements.some(item => visible(item) && item.controlType === 'Button'));
+  if (hits.length !== 1) return undefined;
+  const { root, name, elements: own } = hits[0], bareIn = bare.filter(node => within(node, root));
+  const elsewhere = Object.entries(offscreenUnder).filter(([id]) => byNode.has(id) && byNode.get(id) !== root && !within(byNode.get(id), root)).reduce((sum, [, count]) => sum + count, 0);
+  return { name, elements: own, accessibility: { truncated: bareIn.length > 0 || [root, ...own].some(item => item.hasMoreChildren === true), offscreenOmitted: offscreenOmitted - elsewhere } };
 }
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
 function closeButton(elements) {
@@ -214,8 +219,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       await settle();
       const { elements, accessibility } = await observe(true);
-      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements), seen = dialog?.elements ?? elements;
-      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, accessibility) ? { complete: true } : {}) }) };
+      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements;
+      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, dialog?.accessibility ?? accessibility) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.

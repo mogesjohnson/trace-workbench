@@ -737,6 +737,8 @@ class WinappBackend {
     const root = (windowEntry ?? entry).elements[0];
     const flat = [], hierarchy = [], active = new WeakSet();
     let visited = 0, kept = 0, offscreenOmitted = entry.leftOut ?? 0, filteredOut = 0, truncated = false;
+    // Under which listed node the offscreen ones hang, those included that the bridge left out itself.
+    const offscreenUnder = {}, under = (nodeId, count) => { if (Number.isInteger(count) && count > 0) offscreenUnder[nodeId] = (offscreenUnder[nodeId] ?? 0) + count; };
     // The top node of a walk (window root or scope root) is always kept.
     const starts = entry.elements, tops = new Set(scoped ? starts : [starts[0]]);
     const inside = (element, within) => within === 'skip' || within === 'item' ? within
@@ -754,7 +756,8 @@ class WinappBackend {
       const offscreen = !includeOffscreen && (element.isOffscreen === true || behind > 0 || away.has(element)), hides = offscreen && away.has(element);
       const duplicate = interactiveOnly && !offscreen && duplicateGroup(element, keptParent);
       if ((offscreen || (interactiveOnly && (duplicate || !interactiveNode(element, within)))) && !tops.has(element)) {
-        if (offscreen) offscreenOmitted++; else filteredOut++;
+        if (offscreen) { offscreenOmitted++; under(parentNodeId, 1); } else filteredOut++;
+        under(parentNodeId, element.offscreenLeftOut);
         const below = interactiveOnly && (within === 'skip' || element.type === 'ScrollBar') ? 'skip' : duplicate ? 'header' : within;
         if (hides) behind++;
         for (const child of element.children || []) visit(child, parentNodeId, nestingDepth + 1, below, keptParent);
@@ -763,6 +766,7 @@ class WinappBackend {
         return;
       }
       const nodeId = `n${kept++}`;
+      under(nodeId, element.offscreenLeftOut);
       const more = element.hasMoreChildren === true;
       if (more) truncated = true;
       if (!element.selector) {
@@ -777,6 +781,7 @@ class WinappBackend {
     for (const element of starts) visit(element);
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
+      ...(!interactiveOnly && Object.keys(offscreenUnder).length && Object.keys(offscreenUnder).length <= 16 ? { offscreenUnder } : {}),
       ...(pageLoading(entry) || entry.due ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
   // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.

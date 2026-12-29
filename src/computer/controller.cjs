@@ -686,6 +686,7 @@ function createComputerController(options = {}) {
       coordinateSpace: 'window-local-physical-pixels', coordinates: coordinateContract(bounds, snapshot.dpi, screenshot, snapshot.dpiAwareness), captureMethod: snapshot.captureMethod ?? 'native-window',
       accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth, ...(snapshot.pageLoading === true ? { pageLoading: true } : {}),
         ...(Number.isInteger(snapshot.offscreenOmitted) && snapshot.offscreenOmitted > 0 ? { offscreenOmitted: snapshot.offscreenOmitted } : {}),
+        ...(snapshot.offscreenUnder ? { offscreenUnder: snapshot.offscreenUnder } : {}),
         ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
         ...(Array.isArray(snapshot.hierarchy) && snapshot.hierarchy.length ? { hierarchy: snapshot.hierarchy } : {}) },
       ...(documentElementId === undefined ? {} : { documentRead: snapshot.documentRead }),

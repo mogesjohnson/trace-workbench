@@ -115,6 +115,10 @@ test('read * says complete only when nothing is left out', async () => {
   };
   assert.equal(await complete(plainOne), true);
   assert.equal(await complete(plainOne, true), undefined);
+  const many = (count, type) => Array.from({ length: count }, (_, i) => item(`m${i}`, `Line ${i}`, type, { parentNodeId: 'n0' }));
+  assert.equal(await complete([...plainOne, ...many(25, 'Text')]), true);
+  assert.equal(await complete([...plainOne, ...many(20, 'CheckBox')]), undefined);
+  assert.equal(await complete([...plainOne, item('b', 'x'.repeat(6001), 'Text', { parentNodeId: 'n0' })]), undefined);
   assert.equal(await complete(plainOne, false, 2), undefined);
   assert.equal(await complete([...plainOne, item('p', '', 'Pane', { parentNodeId: 'n0' })]), undefined);
   assert.equal(await complete([...plainOne, item('r', '', 'RadioButton', { parentNodeId: 'n0' })]), undefined);
@@ -221,4 +225,18 @@ test('read * covers an open dialog inside the window and leaves out the controls
     assert.equal(plain.dialog, undefined);
     assert.ok(plain.controls.some(control => control.name === 'Color 1: Black'));
   }
+  // What is cut or offscreen behind the dialog does not make the dialog incomplete; in it, or without a known place, it does.
+  const full = [...behind, popup('d', 'Image Properties'), node('r', 'd', 'Pixels', 'RadioButton'), node('o', 'd', 'OK', 'Button')];
+  const complete = async (accessibility, elements = full) => {
+    const c = fake({ screens: [elements] }), look = c.observe;
+    c.observe = async request => ({ ...await look(request), accessibility });
+    return (await run(c, [{ read: '*' }])).steps[0].complete;
+  };
+  const cut = id => full.map(item => item.id === id ? { ...item, hasMoreChildren: true } : item);
+  assert.equal(await complete({ truncated: true, offscreenOmitted: 2, offscreenUnder: { w: 1, c: 1 } }, cut('c')), true);
+  assert.equal(await complete({ truncated: true }, cut('r')), undefined);
+  assert.equal(await complete({ truncated: true }, cut('d')), undefined);
+  assert.equal(await complete({ truncated: false, offscreenOmitted: 2, offscreenUnder: { w: 1, d: 1 } }), undefined);
+  assert.equal(await complete({ truncated: false, offscreenOmitted: 3, offscreenUnder: { w: 2 } }), undefined);
+  assert.equal(await complete({ truncated: false, hierarchy: [{ nodeId: 'h', parentNodeId: 'd', name: 'Hint', controlType: 'Text' }] }), undefined);
 });

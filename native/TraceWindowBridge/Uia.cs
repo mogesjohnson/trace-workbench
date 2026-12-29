@@ -54,6 +54,7 @@ internal static partial class Program
         public bool IsOffscreen { get; set; }
         public bool IsInvokable { get; set; }
         public bool? HasMoreChildren { get; set; }
+        public int? OffscreenLeftOut { get; set; }
         public int X { get; set; }
         public int Y { get; set; }
         public int Width { get; set; }
@@ -269,19 +270,22 @@ internal static partial class Program
         if (below && copy.Children is null) copy.HasMoreChildren = true;
         return copy;
     }
-    // Without the nodes that are off screen and have nothing on screen below them; `leftOut` counts them.
+    // Without the nodes that are off screen and have nothing on screen below them; `leftOut` counts them,
+    // and each node that stays says how many of them were below it.
     // Pages stay, and one node of each: the caller reads from them whether a page is there and which one.
     private static UiaNode Lean(UiaNode node, ref int leftOut)
     {
         if (node.Children is not { Count: > 0 } children) return node;
         var kept = new List<UiaNode>();
+        var here = 0;
         foreach (var child in children)
         {
             Lean(child, ref leftOut);
-            if (child.IsOffscreen && child.Type != "Document" && child.HasMoreChildren != true && child.Children is not { Count: > 0 }) leftOut++;
+            if (child.IsOffscreen && child.Type != "Document" && child.HasMoreChildren != true && child.Children is not { Count: > 0 }) { leftOut++; here += 1 + (child.OffscreenLeftOut ?? 0); }
             else kept.Add(child);
         }
-        if (kept.Count == 0 && node.Type == "Document") { kept.Add(children[0]); leftOut--; }
+        if (kept.Count == 0 && node.Type == "Document") { kept.Add(children[0]); leftOut--; here -= 1 + (children[0].OffscreenLeftOut ?? 0); }
+        if (here > 0) node.OffscreenLeftOut = here;
         node.Children = kept.Count > 0 ? kept : null;
         return node;
     }

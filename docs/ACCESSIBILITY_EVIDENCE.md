@@ -10,7 +10,8 @@ and must not survive a refresh as target identity.
 
 Offscreen nodes are omitted by default and counted in
 `accessibility.offscreenOmitted`; their kept descendants attach to the nearest kept
-ancestor. The window root is always kept. Pass `includeOffscreen: true` to observe
+ancestor. A full look also gives `accessibility.offscreenUnder`: for each listed node,
+how many offscreen nodes hang below it (absent for more than 16 such nodes). The window root is always kept. Pass `includeOffscreen: true` to observe
 them; the setting is retained server-side for that observation's action check, like
 depth. See [the token cost incident](https://github.com/mogesjohnson/trace-workbench/pull/97) (C1, C2).
 
