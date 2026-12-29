@@ -5,7 +5,7 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, retries: 2, names: 30, reads: 10 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, retries: 2, names: 30, reads: 10, headings: 10, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
@@ -42,6 +42,15 @@ function described(item, elements) {
   const value = shownValue(item, elements);
   return { name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(value === undefined ? {} : { value: String(value).slice(0, 2000) }),
     ...(item.toggleState === undefined ? {} : { toggleState: item.toggleState }) };
+}
+// Pages mark their headings, so a page can be told apart and quoted without a further look.
+function headings(elements) {
+  return (elements ?? []).filter(item => item.heading === true && visible(item) && item.name).slice(0, ORDER_LIMITS.headings).map(item => item.name.slice(0, 200));
+}
+function shownText(elements) {
+  const lines = (elements ?? []).filter(item => visible(item) && item.controlType === 'Text' && item.name?.trim()).map(item => item.name.trim());
+  const text = lines.filter((line, index) => line !== lines[index - 1]).join('\n');
+  return { text: text.slice(0, ORDER_LIMITS.pageText), ...(text.length > ORDER_LIMITS.pageText ? { cut: true } : {}) };
 }
 function webAddress(text) {
   let url;
@@ -145,6 +154,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
       for (const action of [{ type: 'press_key', key: 'ctrl+t' }, { type: 'type_text', text: value }, { type: 'press_key', key: 'delete' }, { type: 'press_key', key: 'enter' }]) { await settle(); await act(action); }
       return settle();
     }
+    if (verb === 'read' && value === '*') { await settle(); return shownText((await observe(true)).elements); }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements) });
     if (verb === 'read') return { found: hits.slice(0, ORDER_LIMITS.reads).map(item => described(item, look.elements)) };
@@ -166,7 +176,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     window = session.window ?? window;
   }
 
-  let stopped, at = 0;
+  let stopped, closeError, at = 0;
   try {
     await start();
     for (const step of steps) {
@@ -181,11 +191,15 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     stopped = { step: at, ...(error.stop ?? { reason: 'step_failed', outcome: 'unknown', error: { code: error.code, message: error.message } }) };
   } finally {
     // The names on screen at the end let the next call be written without another look.
-    if (!stopped && session && !session.gone) { try { await observe(); } catch { look = null; } }
-    if (session) await controller.closeSession({ sessionId: session.sessionId });
+    if (!stopped && session && !session.gone) { try { await settle(); } catch { look = null; } }
+    if (session) { try { await controller.closeSession({ sessionId: session.sessionId }); } catch (error) { closeError = error; } }
+    if (closeError && signal?.aborted) throw closeError;
   }
-  return { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
-    ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements) } : {}) };
+  const report = { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
+    ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
+  // A failed close stays an error, for no further input is safe; the steps already done go with it.
+  if (closeError) throw Object.assign(closeError, { order: report });
+  return report;
 }
 
 module.exports = { ORDER_LIMITS, USABLE, runOrder, parseOrder, matching, containing, plain };

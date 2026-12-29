@@ -87,3 +87,22 @@ test('read gives the chosen entry of a closed drop-down list', async () => {
   assert.deepEqual(await read([list, row('r', '150%'), row('q', '200%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
   assert.deepEqual(await read([{ ...list, expandState: 'expanded' }, row('r', '150%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
 });
+
+test('a page is reported with its headings, and read * gives the text on screen', async () => {
+  const page = [item('h', 'Example Domains', 'Text', { heading: true }), item('t', 'We provide a service.', 'Text'), item('u', 'Below', 'Text', { offscreen: true }), item('b', 'More')];
+  const result = await run(fake({ screens: [page] }), [{ read: '*' }]);
+  assert.deepEqual(result.headings, ['Example Domains']);
+  assert.equal(result.steps[0].text, 'Example Domains\nWe provide a service.');
+  const long = await run(fake({ screens: [[item('t', 'x'.repeat(7000), 'Text')]] }), [{ read: '*' }]);
+  assert.deepEqual([long.steps[0].text.length, long.steps[0].cut, long.headings], [6000, true, undefined]);
+});
+
+test('a failed close stays an error and still says which steps are done', async () => {
+  const c = fake({ screens: [[item('a', 'File')]] });
+  c.closeSession = async () => { throw Object.assign(new Error('no'), { code: 'input_recovery_required' }); };
+  await assert.rejects(run(c, [{ click: 'File' }, { key: 'enter' }]), error => {
+    assert.equal(error.code, 'input_recovery_required');
+    assert.deepEqual([error.order.outcome, error.order.steps.length], ['completed', 2]);
+    return true;
+  });
+});
