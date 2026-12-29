@@ -206,3 +206,19 @@ test('read gives what a field holds, and a wait is not met by words that only st
   assert.deepEqual([all.controls[0].value, all.controls[1].value.length, all.complete], ['2304', 201, undefined]);
   assert.equal((await run(fake({ screens: [[item('s', 'Search', 'Edit', { value: 'dogs' })]] }), [{ wait: 'dogs', waitMs: 100 }])).outcome, 'stopped');
 });
+
+test('read * covers an open dialog inside the window and leaves out the controls behind it', async () => {
+  const node = (id, parentNodeId, name, controlType, more = {}) => ({ ...item(id, name, controlType), treeNodeId: id, parentNodeId, ...more });
+  const popup = (id, name) => node(id, 'w', name, 'Window', { className: 'Popup' });
+  const behind = [node('w', null, 'Test', 'Window'), popup('p', 'Popup'), node('c', 'w', 'Color 1: Black', 'RadioButton', { selected: true })];
+  const dialog = [popup('d', 'Image Properties'), node('g', 'd', 'Units', 'Group'), node('r', 'g', 'Pixels', 'RadioButton', { selected: true }), node('o', 'd', 'OK', 'Button')];
+  const read = async elements => (await run(fake({ screens: [elements] }), [{ read: '*' }])).steps[0];
+  const open = await read([...behind, ...dialog]);
+  assert.equal(open.dialog, 'Image Properties');
+  assert.deepEqual(open.controls.map(control => control.name), ['Pixels', 'OK']);
+  for (const other of [behind, [...behind, popup('t', 'Tip')], [...behind, ...dialog, popup('d2', 'Second'), node('o2', 'd2', 'Yes', 'Button')]]) {
+    const plain = await read(other);
+    assert.equal(plain.dialog, undefined);
+    assert.ok(plain.controls.some(control => control.name === 'Color 1: Black'));
+  }
+});
