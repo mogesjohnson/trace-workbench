@@ -386,6 +386,27 @@ test('a row of an open drop-down list may be clicked inside its own popup, anyth
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row, [...point, ...point]), 'target_occluded', 'a drag');
 });
 
+test('an item of an open Windows Forms menu may be clicked inside its own drop-down, a hidden one may not', async () => {
+  const window = { id: '1234', pid: 7, processId: 7 }, box = (y, more) => ({ controlType: 'MenuItem', name: 'Open', bounds: { x: 10, y, width: 100, height: 20 }, ...more });
+  const row = box(40), items = [box(20, { name: 'New' }), row], menu = { x: 8, y: 18, width: 104, height: 50 };
+  const run = async ({ type = 'ToolBar', target = row, siblings = items, popup = menu, windowId = '99', pid = 7 } = {}) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+    backend.bridge = async () => ({ method: 'public-win32-hit', points: [{ x: 60, y: 50, clear: false, coveredBy: { related: true, windowId: '99' } }] });
+    backend.served = async () => ({ points: [{ x: 60, y: 50, type, name: 'FileDropDown' }] });
+    backend.relatedWindows = async () => popup ? { available: true, windows: [{ windowId, pid, bounds: popup }] } : { available: false };
+    return backend.assertNoOwnPopup(window, undefined, [{ x: 60, y: 50 }], target, null, siblings).then(id => id, error => error.code);
+  };
+  assert.equal(await run(), '99');
+  assert.equal(await run({ siblings: null }), 'target_occluded', 'a menu bar item under another drop-down');
+  assert.equal(await run({ popup: { ...menu, y: 38, height: 200 } }), 'target_occluded', 'a popup that does not hold the whole menu');
+  assert.equal(await run({ siblings: [box(20, { expandState: 'expanded' }), row] }), 'target_occluded', 'a submenu may lie on top');
+  assert.equal(await run({ target: box(400) }), 'target_occluded', 'the item has moved');
+  assert.equal(await run({ target: { ...row, controlType: 'ListItem' } }), 'target_occluded');
+  assert.equal(await run({ type: 'Pane' }), 'target_occluded');
+  assert.equal(await run({ popup: null }), 'target_occluded', 'the popups cannot be read');
+  assert.equal(await run({ windowId: '98' }), 'target_occluded'); assert.equal(await run({ pid: 8 }), 'target_occluded');
+});
+
 test('after a click on a link the look waits for that page, also when the browser shows no load', async () => {
   const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
   const texts = name => Array.from({ length: 10 }, (_, i) => ({ selector: `${name}-${i}`, type: 'Text', ...rect }));
