@@ -440,6 +440,30 @@ internal static partial class Program
         return events;
     }
 
+    // Notepad's text control loses letters of a burst although SendInput accepts them all; one character
+    // per call, 15 ms apart, arrives whole (the finding and the pace are Freefall's, MIT, public #939).
+    // A text too long for the time limit of one call keeps the bursts; the text check after input tells a loss.
+    private const int PacedText = 800;
+    private static bool DropsBursts(nint hwnd)
+    {
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, out _), ref gui) && gui.Focus != 0 && ClassName(gui.Focus) == "RichEditD2DPT";
+    }
+    private static List<string> TextChunks(string text, bool paced)
+    {
+        text = text.Replace("\r\n", "\r").Replace('\n', '\r');
+        var size = paced && text.Length <= PacedText ? 1 : 16;
+        var chunks = new List<string>();
+        for (var at = 0; at < text.Length;)
+        {
+            var length = Math.Min(size, text.Length - at);
+            // Both halves of a character outside the basic plane go in one call.
+            if (at + length < text.Length && char.IsSurrogatePair(text[at + length - 1], text[at + length])) length += 1;
+            chunks.Add(text.Substring(at, length)); at += length;
+        }
+        return chunks;
+    }
+
     private static void TypeKeys(string[] args)
     {
         if (args.Length != 5 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
@@ -450,7 +474,7 @@ internal static partial class Program
         var layout = GetKeyboardLayout(GetWindowThreadProcessId(hwnd, out _));
         var batches = new List<List<Input>>();
         if (args[3] == "chord") batches.Add(ChordEvents(args[4], layout));
-        else foreach (var chunk in args[4].Replace("\r\n", "\r").Replace('\n', '\r').Chunk(16))
+        else foreach (var chunk in TextChunks(args[4], DropsBursts(hwnd)))
         {
             var events = new List<Input>();
             foreach (var value in chunk) AppendChar(events, value, layout);
@@ -463,7 +487,8 @@ internal static partial class Program
         {
             if (sent > 0)
             {
-                Thread.Sleep(15);
+                TimeBeginPeriod(1);
+                try { Thread.Sleep(15); } finally { TimeEndPeriod(1); }
                 if (GetForegroundWindow() is var front && front != hwnd)
                 {
                     GetWindowThreadProcessId(front, out var frontPid);
@@ -488,6 +513,8 @@ internal static partial class Program
             try { ChordEvents(refused, 0); } catch (BridgeException error) { rejected = error.Code == "input_not_served"; }
             Require(rejected);
         }
+        Require(TextChunks("a\r\nb\ud83d\ude00c", true).SequenceEqual(["a", "\r", "b", "\ud83d\ude00", "c"]));
+        Require(TextChunks(new string('a', 33), false).Select(chunk => chunk.Length).SequenceEqual([16, 16, 1]) && TextChunks(new string('a', PacedText + 1), true)[0].Length == 16);
         var unicode = new List<Input>(); AppendChar(unicode, '\u6f22', 0);
         Require(unicode.Count == 2 && unicode[0].Mouse.X == 0x6f22 << 16 && unicode[0].Mouse.Y == 4 && unicode[1].Mouse.Y == 6);
     }
