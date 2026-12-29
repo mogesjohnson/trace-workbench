@@ -15,7 +15,7 @@ This is the single source for what TRACE promises: what is covered, what each ve
 | **Experimental** | `trace-phone` and its `phone_*` tools | May change in any release. Tested on one owner phone only |
 | **Upstream** | REA analysis (`rea-agents`) | Governed by its pin and by upstream. TRACE versions are independent of it |
 
-The seven tools are `trace_computer_doctor`, `trace_computer_list_windows`, `trace_computer_launch`, `trace_computer_open_session`, `trace_computer_observe`, `trace_computer_act` and `trace_computer_close_session`.
+The eight tools are `trace_computer_do`, `trace_computer_doctor`, `trace_computer_list_windows`, `trace_computer_launch`, `trace_computer_open_session`, `trace_computer_observe`, `trace_computer_act` and `trace_computer_close_session`.
 
 The Stable tier includes the action forms, units and limits in [Computer Use](COMPUTER_USE.md). Unsupported fields are rejected.
 

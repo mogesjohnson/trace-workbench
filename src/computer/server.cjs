@@ -6,6 +6,7 @@ const { z } = require("zod");
 const { version } = require("../../package.json");
 const { safeError, SEQUENCE_LIMIT } = require("./controller.cjs");
 const { LIMITS, KEY_PATTERN, ACCESSIBILITY_ACTIONS, parseAction } = require("./action-contract.cjs");
+const { runOrder, ORDER_LIMITS, USABLE } = require("./order.cjs");
 const { performance } = require("node:perf_hooks");
 
 const id = z.string().min(1).max(256);
@@ -111,6 +112,8 @@ function toolResult(value) {
   return result;
 }
 
+const orderText = z.string().min(1).max(LIMITS.text).optional();
+
 function createComputerServer({ controller, onError = () => {} } = {}) {
   for (const method of ["doctor", "listWindows", "openSession", "observe", "act", "closeSession", "close"]) {
     if (typeof controller?.[method] !== "function") throw new TypeError(`Computer controller requires ${method}()`);
@@ -144,13 +147,14 @@ function createComputerServer({ controller, onError = () => {} } = {}) {
         // listWindows takes its filters with the call options.
         const result = method === "doctor" ? await controller.doctor({ ...args, signal })
           : method === "listWindows" ? await controller.listWindows({ ...args, signal })
+          : method === "do" ? await runOrder(controller, args, { signal })
           : await controller[method](args, { signal });
         controllerReturned = true;
         return toolResult(result);
       } catch (error) {
         // Projection can fail after successful input. Only a controller rejection
         // carrying explicit dispatch proof may label an act as not dispatched.
-        return errorResult(error, { action: method === "act", explicitOutcomeAllowed: !controllerReturned,
+        return errorResult(error, { action: method === "act" || method === "do", explicitOutcomeAllowed: !controllerReturned,
           cleanupUnknown: method === "closeSession" || (method === "openSession" && controllerReturned) });
       }
     });
@@ -187,6 +191,11 @@ function createComputerServer({ controller, onError = () => {} } = {}) {
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
   if (typeof controller.launch === "function") register("trace_computer_launch", "Start an application without a shell and return its new windows in the list_windows form; open_session accepts their IDs directly. app is an App Paths name (such as notepad; .exe optional), settings or a packaged AUMID (PackageFamilyName!AppId), or an allowlisted Settings page: ms-settings:display, sound, notifications, power, storage, about, bluetooth, network-status, personalization, dateandtime or windowsupdate. Other URIs and paths are unsupported. Close any open session first. handedOff: true means another process owns the new windows (single-instance apps; packaged apps hosted by ApplicationFrameHost); they are still new and run the requested app. alreadyOpen: true means a packaged app was open already and its window was brought to the front, not started again; it may hold the user's work. A terminal or Claude returns code protected_window and is not touched. An unknown outcome is never relaunched automatically.",
     z.strictObject({ app: z.string().min(1).max(128) }), "launch", { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+  if (typeof controller.launch === "function") register("trace_computer_do", "Do a whole order in one call: open or pick one window, then run named steps in order. Prefer it whenever the names on screen are known or can be guessed; it opens and closes its own session, so close any open session first. Give exactly one of app (as in launch), windowId or windowTitle (substring). Each step has exactly one of: click (the name of a control; kind narrows it), type (text; into names the field), key (such as ctrl+s), wait (words that must appear), go (http or https address, in a new browser tab), read (words to look up; returns name and value). Every step waits for its name, up to waitMs (default 5000). A missing or double name stops the order with nothing sent for that step and returns the names on screen; send only the rest then. Never repeat a step whose outcome is unknown before looking.",
+    z.strictObject({ app: z.string().min(1).max(128).optional(), windowId: id.optional(), windowTitle: z.string().min(1).max(256).optional(),
+      steps: z.array(z.strictObject({ click: orderText, type: orderText, key: orderText, wait: orderText, go: orderText, read: orderText,
+        into: orderText, kind: z.enum([...USABLE]).optional(), waitMs: z.number().int().min(0).max(ORDER_LIMITS.maxWaitMs).optional() })).min(1).max(ORDER_LIMITS.steps) }), "do",
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
   register("trace_computer_close_session", "Release this session's desktop lease without closing the target application.",
     z.strictObject({ sessionId: id }), "closeSession", { ...sessionMutation, idempotentHint: true });
 

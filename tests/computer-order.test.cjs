@@ -1,0 +1,86 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { runOrder, parseOrder } = require('../src/computer/order.cjs');
+
+const box = { x: 1, y: 1, width: 10, height: 10 };
+const item = (id, name, controlType = 'Button', more = {}) => ({ id, name, controlType, enabled: true, bounds: box, ...more });
+// Each screen is a list of elements; a click on an id listed in `leads` shows the next one.
+function fake({ screens, leads = {}, processName = 'notepad', acts = [] }) {
+  const log = [], window = { id: '7', title: 'Test', processName };
+  let screen = 0, looks = 0;
+  return { log,
+    launch: async ({ app }) => { log.push(['launch', app]); return { outcome: 'launched', windows: [window] }; },
+    listWindows: async () => ({ windows: [window] }),
+    openSession: async () => { log.push(['open']); return { sessionId: 's', window }; },
+    observe: async () => ({ observationId: `o${looks += 1}`, window, elements: screens[screen] }),
+    act: async ({ action }) => {
+      log.push([action.type, action.elementId ?? action.text ?? action.key]);
+      const next = acts.shift();
+      if (next instanceof Error) throw next;
+      if (next) return next;
+      if (leads[action.elementId] !== undefined) screen = leads[action.elementId];
+      return { outcome: 'completed' };
+    },
+    closeSession: async () => { log.push(['close']); } };
+}
+const refused = outcome => Object.assign(new Error('no'), { code: 'target_occluded', details: { outcome } });
+const run = (controller, steps, more = {}) => runOrder(controller, { app: 'notepad', steps, ...more }, { sleep: async () => {} });
+
+test('a whole order runs in one call and closes its own session', async () => {
+  const c = fake({ screens: [[item('a', 'File', 'MenuItem')], [item('b', 'Page setup...', 'MenuItem')], [item('x', 'Orientation', 'Text')]], leads: { a: 1, b: 2 } });
+  const result = await run(c, [{ click: 'File' }, { click: 'Page setup' }, { wait: 'orientation' }]);
+  assert.equal(result.outcome, 'completed');
+  assert.deepEqual(c.log, [['launch', 'notepad'], ['open'], ['click', 'a'], ['click', 'b'], ['close']]);
+});
+
+test('a slip anywhere in the order is found before anything is opened', async () => {
+  for (const steps of [[], [{ click: 'File' }, { press: 'x' }], [{ click: 'File', key: 'enter' }], [{ click: 'File' }, { go: 'file:///c:/x' }], [{ go: 'https://a:b@example.com' }], [{ click: 'File', kind: 'Pane' }]]) {
+    const c = fake({ screens: [[item('a', 'File')]] });
+    await assert.rejects(run(c, steps), error => error.details.outcome === 'not_dispatched');
+    assert.deepEqual(c.log, []);
+  }
+  assert.throws(() => parseOrder({ app: 'a', windowId: '1', steps: [{ key: 'enter' }] }), { code: 'invalid_order' });
+});
+
+test('a missing or double name stops with nothing sent and the names on screen', async () => {
+  const missing = fake({ screens: [[item('a', 'File')]] });
+  const first = await run(missing, [{ click: 'Edit', waitMs: 0 }, { click: 'File' }]);
+  assert.deepEqual([first.outcome, first.stopped.reason, first.stopped.outcome, first.stopped.names], ['stopped', 'name_not_found', 'not_dispatched', ['File']]);
+  assert.deepEqual(missing.log.map(([verb]) => verb), ['launch', 'open', 'close']);
+  const screens = [[item('a', 'Home'), item('b', 'Home', 'ListItem'), item('z', 'Home', 'MenuItem', { bounds: { ...box, width: 0 } })]];
+  const twice = await run(fake({ screens }), [{ click: 'Home', waitMs: 0 }]);
+  assert.deepEqual([twice.stopped.reason, twice.stopped.matches.length], ['name_not_single', 2]);
+  const kind = fake({ screens });
+  assert.equal((await run(kind, [{ click: 'Home', kind: 'ListItem' }])).outcome, 'completed');
+  assert.deepEqual(kind.log[2], ['click', 'b']);
+});
+
+test('a refused step is tried again, a step with an unknown outcome never is', async () => {
+  const screens = [[item('a', 'File')]], clicks = c => c.log.filter(([verb]) => verb === 'click').length;
+  const again = fake({ screens, acts: [refused('not_dispatched')] });
+  assert.equal((await run(again, [{ click: 'File' }])).outcome, 'completed');
+  assert.equal(clicks(again), 2);
+  const always = fake({ screens, acts: [1, 2, 3, 4].map(() => refused('not_dispatched')) });
+  assert.equal((await run(always, [{ click: 'File' }])).stopped.outcome, 'not_dispatched');
+  assert.equal(clicks(always), 3);
+  const unknown = fake({ screens, acts: [refused('unknown')] });
+  assert.equal((await run(unknown, [{ click: 'File' }, { click: 'File' }])).stopped.outcome, 'unknown');
+  assert.equal(clicks(unknown), 1);
+});
+
+test('terminals are refused, and go works only in a browser', async () => {
+  const terminal = fake({ screens: [[item('a', 'File')]], processName: 'WindowsTerminal' });
+  assert.equal((await run(terminal, [{ click: 'File' }])).stopped.reason, 'protected_window');
+  assert.deepEqual(terminal.log, [['launch', 'notepad']]);
+  assert.equal((await run(fake({ screens: [[]] }), [{ go: 'https://example.com/' }])).stopped.reason, 'not_a_browser');
+});
+
+test('read gives the chosen entry of a closed drop-down list', async () => {
+  const list = item('c', 'Scale', 'ComboBox', { treeNodeId: 'n1', expandState: 'collapsed' }), row = (id, name) => item(id, name, 'ListItem', { parentNodeId: 'n1' });
+  const read = async elements => (await run(fake({ screens: [elements] }), [{ read: 'Scale' }])).steps[0].found;
+  assert.deepEqual(await read([list, row('r', '150%')]), [{ name: 'Scale', controlType: 'ComboBox', value: '150%' }]);
+  assert.deepEqual(await read([list, row('r', '150%'), row('q', '200%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
+  assert.deepEqual(await read([{ ...list, expandState: 'expanded' }, row('r', '150%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
+});

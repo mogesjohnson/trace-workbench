@@ -490,7 +490,7 @@ class WinappBackend {
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
   // A row of an open drop-down list or an item of an open menu lies in such a popup itself: it may be clicked when what is on top at
-  // the point is that very row, or (Firefox) the list the row is in.
+  // the point is that very row, or (Firefox) the list the row is in, or (WinUI) the row's own label: a Text with the very same name.
   async assertNoOwnPopup(window, signal, points, row = null, list = null) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
@@ -500,7 +500,8 @@ class WinappBackend {
     const covered = result.points.find(item => !item.clear && item.coveredBy.related);
     if (covered && ['ListItem', 'MenuItem'].includes(row?.controlType) && row.name && points.length === 1) {
       const top = (await this.served('at', window, signal, [String(covered.x), String(covered.y)]))?.points?.[0];
-      if (top?.x === covered.x && top.y === covered.y && [row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))) return covered.coveredBy.windowId;
+      if (top?.x === covered.x && top.y === covered.y && ([row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))
+        || (top.type === 'Text' && top.name === row.name.slice(0, 120)))) return covered.coveredBy.windowId;
     }
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });

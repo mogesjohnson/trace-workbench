@@ -31,6 +31,18 @@ function containing(elements, words) {
   const same = shown.filter(item => plain(item.name) === wanted);
   return same.length ? same : shown.filter(item => plain(item.name).includes(wanted) || String(item.value ?? '').toLowerCase().includes(wanted));
 }
+// A closed drop-down list that has no value of its own holds the chosen entry as its only row.
+function shownValue(item, elements) {
+  if (item.value !== undefined) return item.value;
+  if (item.controlType !== 'ComboBox' || item.expandState === 'expanded' || item.treeNodeId === undefined) return undefined;
+  const rows = elements.filter(row => row.parentNodeId === item.treeNodeId && row.controlType === 'ListItem');
+  return rows.length === 1 ? rows[0].name : undefined;
+}
+function described(item, elements) {
+  const value = shownValue(item, elements);
+  return { name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(value === undefined ? {} : { value: String(value).slice(0, 2000) }),
+    ...(item.toggleState === undefined ? {} : { toggleState: item.toggleState }) };
+}
 function webAddress(text) {
   let url;
   try { url = new URL(text); } catch { throw fail('invalid_order', 'go needs a complete http or https address.'); }
@@ -56,7 +68,9 @@ function parseOrder({ app, windowId, windowTitle, steps } = {}) {
 }
 
 async function runOrder(controller, order, { signal, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
-  const steps = parseOrder(order), started = now(), done = [], options = { signal };
+  let steps;
+  try { steps = parseOrder(order); } catch (error) { error.details = { ...error.details, outcome: 'not_dispatched' }; throw error; }
+  const started = now(), done = [], options = { signal };
   let session, look, window;
   const stop = (reason, more = {}) => Object.assign(fail(reason, reason), { stop: { reason, ...more } });
   const names = (elements, types = USABLE) => [...new Set((elements ?? []).filter(item => visible(item) && types.has(item.controlType) && item.name).map(item => item.name.slice(0, 80)))].slice(0, ORDER_LIMITS.names);
@@ -133,7 +147,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements) });
-    if (verb === 'read') return { found: hits.slice(0, ORDER_LIMITS.reads).map(item => ({ name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(item.value === undefined ? {} : { value: String(item.value).slice(0, 2000) }) })) };
+    if (verb === 'read') return { found: hits.slice(0, ORDER_LIMITS.reads).map(item => described(item, look.elements)) };
   }
   async function start() {
     let found;
