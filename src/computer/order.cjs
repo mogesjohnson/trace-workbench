@@ -58,6 +58,11 @@ function webAddress(text) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[\u0000-\u0020]/.test(text)) throw fail('invalid_order', 'go needs a complete http or https address without a login.');
   return url.href;
 }
+// Notepad's open menu took a mouse click on an item and did nothing (17 of 17 in a window with many tabs), at rest too.
+// An item without a submenu is therefore invoked; the menu's own entry (File) and submenus keep the click.
+const inOpenMenu = (target, elements) => target.controlType === 'MenuItem' && target.expandState === undefined
+  && (elements ?? []).some(item => item.controlType === 'MenuItem' && item.expandState === 'expanded');
+
 // The whole order is checked before the first step, so a slip in step 5 leaves nothing half done.
 function parseOrder({ app, windowId, windowTitle, steps } = {}) {
   if ([app, windowId, windowTitle].filter(item => item !== undefined).length !== 1) throw fail('invalid_order', 'Give exactly one of app, windowId or windowTitle.');
@@ -140,7 +145,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
   }
   async function run({ verb, value, into, kind, waitMs }) {
-    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: 'click', elementId: target.id }));
+    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: inOpenMenu(target, look.elements) ? 'invoke' : 'click', elementId: target.id }));
     if (verb === 'key') { await settle(); return act({ type: 'press_key', key: value }); }
     if (verb === 'type') {
       if (into === undefined) { await settle(); return act({ type: 'type_text', text: value }); }

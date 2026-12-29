@@ -57,6 +57,13 @@ test('a missing or double name stops with nothing sent and the names on screen',
   assert.deepEqual(kind.log[2], ['click', 'b']);
 });
 
+test('an item of an open menu is invoked, the menu itself and a submenu are clicked', async () => {
+  const file = expandState => item('a', 'File', 'MenuItem', { expandState }), page = item('b', 'Page setup', 'MenuItem'), recent = item('r', 'Recent', 'MenuItem', { expandState: 'collapsed' });
+  const c = fake({ screens: [[file('collapsed')], [file('expanded'), page, recent]], leads: { a: 1 } });
+  assert.equal((await run(c, [{ click: 'File' }, { click: 'Recent' }, { click: 'Page setup' }])).outcome, 'completed');
+  assert.deepEqual(c.log.slice(2, -1), [['click', 'a'], ['click', 'r'], ['invoke', 'b']]);
+});
+
 test('a refused step is tried again, a step with an unknown outcome never is', async () => {
   const screens = [[item('a', 'File')]], clicks = c => c.log.filter(([verb]) => verb === 'click').length;
   const again = fake({ screens, acts: [refused('not_dispatched')] });
