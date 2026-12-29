@@ -239,6 +239,10 @@ test('read * says which menu is open and lists only its items', async () => {
   // A right-click menu: nothing is expanded, a popup of kind "menu" holds the items. Without that popup nothing is claimed.
   const related = { available: true, windows: [{ windowId: '9', kind: 'menu', bounds: { x: 88, y: 150, width: 244, height: 110 } }] }, context = [...drop, ...bar('collapsed')];
   assert.deepEqual(await menu(context, { relatedWindows: related }), { name: 'right-click menu', items: [{ name: 'Open...' }, { name: 'Save as', submenu: true }, { name: 'Print...', enabled: false }] });
+  // File Explorer: one menu in two windows (icons, list), and every item listed twice with two ids.
+  const icon = { id: 'cut1', name: 'Cut', controlType: 'MenuItem', bounds: { x: 910, y: 910, width: 40, height: 40 } }, row = { id: 'open1', name: 'Open', controlType: 'MenuItem', bounds: { x: 910, y: 1010, width: 200, height: 30 } };
+  const two = { available: true, windows: [{ kind: 'menu', bounds: { x: 900, y: 1000, width: 220, height: 90 } }, { kind: 'menu', bounds: { x: 900, y: 900, width: 220, height: 60 } }] };
+  assert.deepEqual(await menu([icon, { ...icon, id: 'cut2' }, row, { ...row, id: 'open2' }], { relatedWindows: two }), { name: 'right-click menu', items: [{ name: 'Cut' }, { name: 'Open' }] });
   assert.equal(await menu(context, { relatedWindows: { available: true, windows: [{ ...related.windows[0], kind: 'tooltip' }] } }), undefined);
   assert.equal(await menu(context, { relatedWindows: { available: false } }), undefined);
   // Its submenu, also with one row level with the entry (By name was left out).

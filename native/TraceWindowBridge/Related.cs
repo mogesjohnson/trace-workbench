@@ -159,7 +159,11 @@ internal static partial class Program
                 if (inner.BuildUpdatedCache(cache) is not { } updated) break;
                 inner = updated;
             }
-            return (Type: UiaTypeName(element.CachedControlType), Name: element.CachedName);
+            // File Explorer's right-click menu is a row of icons (a Menu, deeper) and a list (menu items without a Menu), each in its own host.
+            var holdsMenu = false;
+            if (RelatedHost(element.CachedControlType) && ClassName(hwnd).StartsWith("Microsoft.UI.Content.", StringComparison.Ordinal) && Environment.TickCount64 < deadline
+                && element.FindAllBuildCache(ScopeDescendants, Automation.CreatePropertyCondition(UiaControlType, 50011 /* MenuItem */), cache) is { Length: > 1 }) holdsMenu = true;
+            return (Type: holdsMenu ? "ControlType.Menu" : UiaTypeName(element.CachedControlType), Name: element.CachedName);
         });
         try { return read.Wait(TimeSpan.FromMilliseconds(remaining)) ? (read.Result.Type, read.Result.Name, null) : (null, null, "uia_timeout"); }
         catch (AggregateException) { return (null, null, "uia_unavailable"); }

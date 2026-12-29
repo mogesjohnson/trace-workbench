@@ -116,11 +116,14 @@ function submenu(items, open) {
 const listed = column => [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
   .map(item => ({ name: item.name.slice(0, 200), ...(item.enabled === false ? { enabled: false } : {}), ...(item.toggleState === 'on' ? { toggleState: 'on' } : {}), ...(item.expandState === 'collapsed' ? { submenu: true } : {}) }));
 function openMenu(elements, related) {
-  const items = once((elements ?? []).filter(item => item.controlType === 'MenuItem' && item.bounds && visible(item)));
+  // File Explorer lists every item of its right-click menu twice, with two ids at the very same place.
+  const items = once((elements ?? []).filter(item => item.controlType === 'MenuItem' && item.bounds && visible(item)))
+    .filter((item, at, all) => all.findIndex(other => other.name === item.name && JSON.stringify(other.bounds) === JSON.stringify(item.bounds)) === at);
   const open = items.filter(item => item.expandState === 'expanded');
   if (!open.length) {
-    const box = related?.available ? related.windows.find(item => item.kind === 'menu')?.bounds : undefined;
-    const inside = box ? items.filter(({ name, bounds: b }) => name?.trim() && b.x >= box.x && b.y >= box.y && b.x + b.width <= box.x + box.width && b.y + b.height <= box.y + box.height) : [];
+    // File Explorer draws one menu in two windows: the row of icons and the list.
+    const boxes = related?.available ? related.windows.filter(item => item.kind === 'menu').map(item => item.bounds) : [];
+    const inside = items.filter(({ name, bounds: b }) => name?.trim() && boxes.some(box => b.x >= box.x && b.y >= box.y && b.x + b.width <= box.x + box.width && b.y + b.height <= box.y + box.height));
     return inside.length ? { name: 'right-click menu', items: listed(inside) } : undefined;
   }
   if (open.some(item => !item.name?.trim())) return undefined;
