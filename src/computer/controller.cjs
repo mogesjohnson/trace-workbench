@@ -331,10 +331,10 @@ function createComputerController(options = {}) {
     if (result.outcome !== 'launched') {
       return { outcome: result.outcome, app: target.name, ...(result.code ? { code: result.code } : {}), ...(result.cleanup ? { cleanup: result.cleanup } : {}),
         nextStep: result.outcome === 'unknown' ? 'The app may have started. List windows before deciding; it is not relaunched automatically.'
-          : result.code === 'already_running' ? 'The app is already open and was not touched. TRACE does not adopt windows it did not start.' : 'Nothing was started.' };
+          : result.code === 'protected_window' ? 'The app is a terminal or Claude and was not touched.' : 'Nothing was started.' };
     }
     for (const window of result.windows) discovered.set(window.id, window);
-    return { outcome: 'launched', app: target.name, pid: result.process.pid, ...(result.ownership === 'handed-off' ? { handedOff: true } : {}),
+    return { outcome: 'launched', app: target.name, pid: result.process.pid, ...(result.alreadyOpen ? { alreadyOpen: true } : {}), ...(result.ownership === 'handed-off' ? { handedOff: true } : {}),
       windows: result.windows.map(listedWindow), cleanup: result.cleanup };
   }
 

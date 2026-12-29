@@ -157,7 +157,7 @@ These codes are stable: clients may branch on `error.code` for them, and renamin
 | | `unknown_application` | No registered app has this name | Check the name |
 | | `ambiguous_application` | Several registered EXEs have this name | Use a more exact target |
 | | `application_already_attempted` | The last launch outcome was unknown | List windows. Do not relaunch |
-| | `already_running` | The app already has a window. Nothing was touched | List windows |
+| | `protected_window` | The app is a terminal or Claude and already open. Nothing was touched | Leave it alone |
 | Setup | `engine_unavailable` | The pinned engine could not start | Run setup |
 | | `engine_integrity` | A pinned engine file failed its hash | Run setup |
 | | `bridge_unavailable` | The window bridge is not built | Run setup |

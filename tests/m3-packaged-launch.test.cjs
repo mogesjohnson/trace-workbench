@@ -17,13 +17,17 @@ const frame = { id: '900', pid: 650, processName: 'ApplicationFrameHost', title:
 // scenario: 'frame' (new frame hosting Settings), 'own' (the app's own window), 'running'
 // (Settings open before launch), 'other' (new frame hosting another app), 'missing' (not installed).
 function fakeDesktop(scenario) {
-  const state = { activations: [], started: false, releases: 0, acquired: 0, bridge: [] };
+  const state = { activations: [], started: false, releases: 0, acquired: 0, bridge: [], fronted: [] };
   const own = { ...frame, id: '901', pid: 700, processName: 'SystemSettings', className: 'Window', processCreationTime: '200', executable: 'C:\\Windows\\ImmersiveControlPanel\\SystemSettings.exe' };
   const appears = scenario === 'own' ? own : frame;
-  const live = () => [owner, ...(scenario === 'running' || state.started ? [appears] : [])]
+  const live = () => [owner, ...(['running', 'terminal', 'asleep', 'spoofed'].includes(scenario) || state.started ? [appears] : [])]
+    .map(item => scenario === 'terminal' && item.id === '900' ? { ...item, executable: 'C:\\Apps\\WindowsTerminal.exe' } : item)
+    .map(item => scenario === 'spoofed' && item.id === '900' && !state.started ? { ...item, executable: 'C:\\Apps\\other.exe' } : item)
     .map(item => ({ ...item, bounds: { x: null, y: null, width: 1000, height: 700 } }));
   const identity = pair => {
     const [hwnd, pid] = pair.split(':'), base = { hwnd, pid: Number(pid), aumid: null, hosted: [] };
+    if (hwnd === frame.id && scenario === 'asleep') return { ...base, cloaked: !state.started, hosted: [{ pid: 700, aumid: SETTINGS }] };
+    if (hwnd === frame.id && scenario === 'spoofed' && !state.started) return { ...base, frameAumid: SETTINGS };
     if (hwnd === frame.id) return { ...base, hosted: [{ pid: 700, aumid: scenario === 'other' ? 'Other.App_8wekyb3d8bbwe!App' : SETTINGS }] };
     if (hwnd === own.id) return { ...base, aumid: SETTINGS };
     return base;
@@ -41,6 +45,7 @@ function fakeDesktop(scenario) {
         return { aumid: args[0].toLowerCase(), family: args[0].split('!')[0] };
       }
       if (verb === 'packaged-identities') return { windows: args.map(identity) };
+      if (verb === 'activate') { state.fronted.push(_window.id); return { foreground: true, enabled: true }; }
       assert.equal(verb, 'activate-package');
       state.activations.push(args); state.started = true;
       return { aumid: args[0], pid: 700, protocol: args.length === 2 };
@@ -73,12 +78,35 @@ test("a packaged app's own new window is a created-process launch", async () => 
   assert.deepEqual(d.state.activations, [[SETTINGS]]);
 });
 
-test('an already open instance is reported and never activated', async () => {
+test('an already open instance is brought to the front and not started again', async () => {
   const d = fakeDesktop('running');
   const result = await d.packaged().launch({ aumid: SETTINGS });
-  assert.deepEqual({ outcome: result.outcome, code: result.code, cleanup: result.cleanup }, { outcome: 'not_dispatched', code: 'already_running', cleanup: 'confirmed' });
-  assert.deepEqual(d.state.activations, []);
+  assert.deepEqual({ outcome: result.outcome, code: result.code, cleanup: result.cleanup }, { outcome: 'launched', code: undefined, cleanup: 'confirmed' });
+  assert.equal(result.alreadyOpen, true); assert.deepEqual(result.windows.map(window => window.id), ['900']);
+  assert.deepEqual(d.state.activations, []); assert.deepEqual(d.state.fronted, ['900']);
   assert.equal(d.state.releases, 1);
+});
+
+test('a Settings page travels to the open window', async () => {
+  const d = fakeDesktop('running');
+  const result = await d.packaged().launch({ aumid: SETTINGS, uri: 'ms-settings:display' });
+  assert.equal(result.outcome, 'launched', JSON.stringify(result)); assert.equal(result.alreadyOpen, true);
+  assert.deepEqual(d.state.activations, [[SETTINGS, 'ms-settings:display']]);
+});
+
+test('a sleeping Store app (cloaked frame) is woken, and its reused frame is the new window', async () => {
+  const d = fakeDesktop('asleep');
+  const result = await d.packaged().launch({ aumid: SETTINGS });
+  assert.equal(result.outcome, 'launched', JSON.stringify(result)); assert.equal(result.alreadyOpen, undefined);
+  assert.deepEqual(result.windows.map(window => window.id), ['900']); assert.deepEqual(d.state.fronted, []);
+});
+
+test('an open terminal is refused, and an ID on a foreign window proves nothing', async () => {
+  const d = fakeDesktop('terminal'), result = await d.packaged().launch({ aumid: SETTINGS });
+  assert.deepEqual({ outcome: result.outcome, code: result.code }, { outcome: 'not_dispatched', code: 'protected_window' });
+  assert.deepEqual([d.state.fronted, d.state.activations], [[], []]);
+  const spoofed = fakeDesktop('spoofed'); await spoofed.packaged().launch({ aumid: SETTINGS });
+  assert.deepEqual(spoofed.state.fronted, []);
 });
 
 test('a new frame hosting another app proves nothing: the launch stays unknown and is not replayed', async () => {
@@ -138,11 +166,11 @@ test('only exact allowlisted ms-settings: pages launch; other URIs and paths are
   assert.deepEqual(s.state.activations, [[SETTINGS, 'ms-settings:display']]);
 });
 
-test('an already open Settings window is reported to the agent and left alone', async t => {
+test('an already open Settings window comes to the front and says so', async t => {
   const s = await server(t, 'running');
   const { result } = await s.call('launch', { app: 'settings' });
-  assert.equal(result.structuredContent.outcome, 'not_dispatched'); assert.equal(result.structuredContent.code, 'already_running');
-  assert.match(result.structuredContent.nextStep, /not touched/);
+  assert.equal(result.structuredContent.outcome, 'launched'); assert.equal(result.structuredContent.alreadyOpen, true);
+  assert.deepEqual(s.state.fronted, ['900']);
   assert.deepEqual(s.state.activations, []);
 });
 
