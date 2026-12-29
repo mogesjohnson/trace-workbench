@@ -117,6 +117,19 @@ internal static partial class Program
         Write(new { hwnd = raw.ToString(), pid, method = "public-win32-hit", points = results });
     }
 
+    // The open right-click menus of this window (a menu bar's menus are listed under the bar already). The menu
+    // names the window it serves, which may be a control inside the root.
+    private static List<nint> RightClickMenus(nint root)
+    {
+        var found = new List<nint>(); var thread = GetWindowThreadProcessId(root, out _);
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        if (!GetGUIThreadInfo(thread, ref gui) || (gui.Flags & 0x10 /* GUI_POPUPMENUMODE */) == 0 || gui.MenuOwner == 0 || GetAncestor(gui.MenuOwner, 2 /* GA_ROOT */) != root) return found;
+        EnumWindows((hwnd, _) => { if (IsWindowVisible(hwnd) && GetWindowThreadProcessId(hwnd, out var _) == thread && ClassName(hwnd) == "#32768") found.Add(hwnd); return true; }, 0);
+        // Open submenus lie above the first menu and are listed under their entry there already.
+        if (found.Count > 1) found.RemoveRange(0, found.Count - 1);
+        return found;
+    }
+
     private static bool OwnedBy(nint hwnd, nint root)
     {
         var owner = GetWindow(hwnd, 4 /* GW_OWNER */);

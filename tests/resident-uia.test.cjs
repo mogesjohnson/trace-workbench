@@ -400,6 +400,8 @@ test('an item of an open Windows Forms menu may be clicked inside its own drop-d
   assert.equal(await run({ type: 'Menu' }), '99', 'older programs name it a Menu');
   assert.equal(await run({ type: 'Menu', popup: { ...menu, y: 38, height: 200 } }), 'target_occluded');
   assert.equal(await run({ siblings: null }), 'target_occluded', 'a menu bar item under another drop-down');
+  assert.equal(await run({ siblings: Object.assign([...items], { rightClick: true }) }), '99', 'a right-click menu, as wide as its popup');
+  assert.equal(await run({ siblings: Object.assign([...items], { rightClick: true }), popup: { ...menu, width: 200 } }), 'target_occluded', 'a narrower column behind a popup');
   assert.equal(await run({ popup: { ...menu, y: 38, height: 200 } }), 'target_occluded', 'a popup that does not hold the whole menu');
   assert.equal(await run({ siblings: [box(20, { expandState: 'expanded' }), row] }), 'target_occluded', 'a submenu may lie on top');
   assert.equal(await run({ target: box(400) }), 'target_occluded', 'the item has moved');

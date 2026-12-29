@@ -136,7 +136,11 @@ const RELATED_KINDS = new Set(['menu', 'tooltip', 'window', 'other']);
 function menuSiblings(elements, id) {
   const parents = new Set(elements.filter(item => item.controlType === 'MenuItem' && item.expandState === 'expanded').map(item => item.treeNodeId));
   const parent = elements.find(item => item.id === id && item.parentNodeId !== undefined && parents.has(item.parentNodeId))?.parentNodeId;
-  return parent === undefined ? null : elements.filter(item => item.parentNodeId === parent && item.controlType === 'MenuItem');
+  if (parent !== undefined) return elements.filter(item => item.parentNodeId === parent && item.controlType === 'MenuItem');
+  // A right-click menu has no such parent: its items are the rows with this one's left edge and width. See inDropDown.
+  const own = elements.find(item => item.id === id && item.bounds);
+  const column = own ? elements.filter(item => item.controlType === 'MenuItem' && item.parentNodeId === own.parentNodeId && item.offscreen !== true && item.bounds?.x === own.bounds.x && item.bounds.width === own.bounds.width) : [];
+  return column.length > 1 ? Object.assign(column, { rightClick: true }) : null;
 }
 function normalizeRelated(native, imagePrefix) {
   const invalid = () => fail('invalid_native_response', 'Invalid related-window response.');
@@ -525,6 +529,8 @@ class WinappBackend {
     if (row.controlType !== 'MenuItem' || !siblings?.length || siblings.some(item => item.expandState === 'expanded')) return false;
     const related = await this.relatedWindows(window, signal);
     const popup = related.available === true ? related.windows.find(item => item.windowId === windowId && item.pid === window.pid)?.bounds : null;
+    // Without a parent the width must fit too (153 of 155 px seen): a menu bar entry behind a popup is far narrower.
+    if (popup && siblings.rightClick && row.bounds.width < popup.width * 0.9) return false;
     return Boolean(popup) && [row, ...siblings].every(({ bounds: b }) => b && b.x >= popup.x && b.y >= popup.y
       && b.x + b.width <= popup.x + popup.width && b.y + b.height <= popup.y + popup.height);
   }

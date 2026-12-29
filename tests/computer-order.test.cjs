@@ -7,14 +7,14 @@ const { runOrder, parseOrder } = require('../src/computer/order.cjs');
 const box = { x: 1, y: 1, width: 10, height: 10 };
 const item = (id, name, controlType = 'Button', more = {}) => ({ id, name, controlType, enabled: true, bounds: box, ...more });
 // Each screen is a list of elements; a click on an id listed in `leads` shows the next one.
-function fake({ screens, leads = {}, processName = 'notepad', acts = [], popup }) {
+function fake({ screens, leads = {}, processName = 'notepad', acts = [], popup, relatedWindows }) {
   const log = [], window = { id: '7', title: 'Test', processName };
   let screen = 0, looks = 0;
   return { log,
     launch: async ({ app }) => { log.push(['launch', app]); return { outcome: 'launched', windows: [window] }; },
     listWindows: async () => ({ windows: [window] }),
     openSession: async () => { log.push(['open']); return { sessionId: 's', window }; },
-    observe: async () => ({ observationId: `o${looks += 1}`, window, elements: screens[screen], ...(popup ? { relatedWindows: { windows: [{ className: popup }] } } : {}) }),
+    observe: async () => ({ observationId: `o${looks += 1}`, window, elements: screens[screen], ...(popup ? { relatedWindows: { windows: [{ className: popup }] } } : relatedWindows ? { relatedWindows } : {}) }),
     act: async ({ action }) => {
       log.push([action.type, action.elementId ?? action.text ?? action.key]);
       const next = acts.shift();
@@ -64,6 +64,14 @@ test('an item of an open WinUI menu is invoked, the menu itself, a submenu and e
     assert.equal((await run(c, [{ click: 'File' }, { click: 'Recent' }, { click: 'Page setup' }])).outcome, 'completed');
     assert.deepEqual(c.log.slice(2, -1), [['click', 'a'], ['click', 'r'], [verb, 'b']]);
   }
+});
+
+test('an order can right-click, always as a real click, and only with the right button', async () => {
+  const sent = [], c = fake({ screens: [[item('a', 'File', 'MenuItem', { expandState: 'expanded' }), item('b', 'Page setup', 'MenuItem')]], popup: 'Microsoft.UI.Content.PopupWindowSiteBridge' }), act = c.act;
+  c.act = async input => { sent.push(input.action); return act(input); };
+  assert.equal((await run(c, [{ click: 'Page setup', button: 'right' }])).outcome, 'completed');
+  assert.deepEqual(sent, [{ type: 'click', elementId: 'b', button: 'right' }]);
+  for (const step of [{ click: 'File', button: 'left' }, { wait: 'File', button: 'right' }]) await assert.rejects(run(c, [step]), { code: 'invalid_order' });
 });
 
 test('one element listed twice counts once, two elements with one name still stop the order', async () => {
@@ -228,7 +236,15 @@ test('read * says which menu is open and lists only its items', async () => {
   assert.equal((await menu([...right.map(one => ({ ...one, bounds: { ...one.bounds, x: 89 - 153 } })), ...opened])).name, 'File > Save as');
   assert.deepEqual(await menu([entry('TIFF', 492, 230, 100, 35), right[0], { ...right[1], expandState: 'expanded' }, ...opened]), { name: 'File > Save as > Other', items: [{ name: 'TIFF' }] });
   assert.equal(await menu([...right.map(one => ({ ...one, bounds: { ...one.bounds, x: 700 } })), ...opened]), undefined);
-  // Closed, a submenu whose items are not there yet, a right-click menu: nothing is claimed.
+  // A right-click menu: nothing is expanded, a popup of kind "menu" holds the items. Without that popup nothing is claimed.
+  const related = { available: true, windows: [{ windowId: '9', kind: 'menu', bounds: { x: 88, y: 150, width: 244, height: 110 } }] }, context = [...drop, ...bar('collapsed')];
+  assert.deepEqual(await menu(context, { relatedWindows: related }), { name: 'right-click menu', items: [{ name: 'Open...' }, { name: 'Save as', submenu: true }, { name: 'Print...', enabled: false }] });
+  assert.equal(await menu(context, { relatedWindows: { available: true, windows: [{ ...related.windows[0], kind: 'tooltip' }] } }), undefined);
+  assert.equal(await menu(context, { relatedWindows: { available: false } }), undefined);
+  // Its submenu, also with one row level with the entry (By name was left out).
+  const sort = [entry('By name', 331, 187, 207, 35), entry('By date', 331, 222, 207, 35)], sorted = [{ ...drop[0], expandState: 'expanded' }, ...drop.slice(1), ...bar('collapsed')];
+  assert.deepEqual(await menu([...sort, ...sorted]), { name: 'right-click menu > Save as', items: [{ name: 'By name' }, { name: 'By date' }] });
+  // Closed, a submenu whose items are not there yet: nothing is claimed.
   assert.equal(await menu([...drop, ...bar('collapsed')]), undefined);
   assert.equal(await menu([{ ...drop[0], expandState: 'expanded' }, ...drop.slice(1), ...bar('expanded')]), undefined);
   assert.equal(await menu(drop.map(one => ({ ...one, expandState: undefined }))), undefined);

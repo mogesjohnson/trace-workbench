@@ -164,6 +164,8 @@ internal static partial class Program
             return node;
         }
         var root = Visit(top, 0, [], false);
+        foreach (var menu in RightClickMenus(hwnd))
+            if (Automation.ElementFromHandleBuildCache(menu, NodeCache(ScopeSubtree)) is { } popup) (root.Children ??= []).Add(Visit(popup, 1, [0, (int)menu], false));
         // Those programs also report the items of an open menu as off screen, because they lie outside the menu bar, and
         // never say that the menu is open. It is when a drop-down is on screen that holds every one of its items.
         var dropDowns = root.Children?.Where(node => node.Type == "Menu" && !node.IsOffscreen && node.Width > 0 && node.Height > 0).ToList() ?? [];
@@ -728,10 +730,12 @@ internal static partial class Program
         var found = Uia(() => points.Select(point =>
         {
             var element = Automation.ElementFromPointBuildCache(point, request);
-            if (element?.GetCachedPropertyValue(UiaRuntimeId) is not int[] runtimeId) return (object)new { x = point.X, y = point.Y };
+            if (element is null) return (object)new { x = point.X, y = point.Y };
+            // A Windows Forms right-click menu has no runtime id: its type is told, without a key it is nobody's identity.
+            var runtimeId = element.GetCachedPropertyValue(UiaRuntimeId) as int[];
             var type = element.CachedControlType - 50000;
             var name = element.CachedName ?? "";
-            return new { x = point.X, y = point.Y, key = string.Join('.', runtimeId), type = type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown", name = name.Length > 120 ? name[..120] : name };
+            return new { x = point.X, y = point.Y, key = runtimeId is null ? "" : string.Join('.', runtimeId), type = type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown", name = name.Length > 120 ? name[..120] : name };
         }).ToList());
         Guard(hwnd, pid);
         WriteUia(new { hwnd = hwnd.ToString(), pid, method = "uia-element-from-point", points = found });

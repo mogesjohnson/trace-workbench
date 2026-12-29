@@ -7,7 +7,7 @@ const { LIMITS, parseAction } = require('./action-contract.cjs');
 
 const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
-const EXTRA = { click: ['kind', 'waitMs'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
+const EXTRA = { click: ['kind', 'waitMs', 'button'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
 const STATEFUL = new Set(['CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Slider', 'Spinner']);
 const FIELDS = new Set(['Edit', 'Document', 'ComboBox']);
@@ -83,33 +83,48 @@ function openDialog(elements, { offscreenOmitted = 0, offscreenUnder = {}, hiera
 // it, or above it at the screen's lower edge. With a submenu open several are expanded: each one's column lies right
 // beside it, the last column is the open submenu, and name is the way there. A right-click menu (none): nothing is claimed.
 function submenu(items, open) {
-  const columns = new Map(), path = [];
+  const columns = new Map();
   for (const item of items) if (item.name?.trim()) { const key = `${item.bounds.x} ${item.bounds.width}`; columns.set(key, [...(columns.get(key) ?? []), item]); }
-  const all = [...columns.values()], home = item => all.find(column => column.includes(item)), used = new Set(), near = (a, b) => Math.abs(a - b) <= 16;
-  const beside = ({ bounds: b }) => all.filter(column => { const c = column[0].bounds, rows = column.map(item => item.bounds.y);
+  const all = [...columns.values()], home = item => all.find(column => column.includes(item)), near = (a, b) => Math.abs(a - b) <= 16;
+  const beside = ({ bounds: b }, used) => all.filter(column => { const c = column[0].bounds, rows = column.map(item => item.bounds.y);
     return !used.has(column) && (near(c.x, b.x + b.width) || near(c.x + c.width, b.x)) && Math.min(...rows) <= b.y + b.height && Math.max(...rows) + c.height >= b.y; });
+  const walk = (column, path, used) => {
+    while (column) {
+      used.add(column);
+      const next = column.filter(item => open.includes(item));
+      if (!next.length) return path.length === open.length ? { path, column } : undefined;
+      if (next.length > 1) return undefined;
+      path.push(next[0]);
+      const found = beside(next[0], used); if (found.length !== 1) return undefined;
+      [column] = found;
+    }
+    return undefined;
+  };
+  // A right-click menu has no entry in a menu bar: every expanded item has others above or below it. The way starts there.
+  if (open.every(item => home(item)?.length > 1)) {
+    const ways = [...new Set(open.map(home))].map(column => walk(column, [], new Set())).filter(Boolean);
+    return ways.length === 1 ? { ...ways[0], path: [{ name: 'right-click menu' }, ...ways[0].path] } : undefined;
+  }
+  if (open.length === 1) return undefined;
   // The menu bar's entry is the expanded one with no other expanded one above it, to its left or in line with it.
   const tops = open.filter(item => home(item) && !open.some(other => other !== item && other.bounds.y + other.bounds.height <= item.bounds.y + 2 && other.bounds.x <= item.bounds.x + item.bounds.width));
   if (tops.length !== 1) return undefined;
-  let [at] = tops, column = all.filter(one => one !== home(at) && one.some(item => open.includes(item)))
+  const [at] = tops, column = all.filter(one => one !== home(at) && one.some(item => open.includes(item)))
     .sort((a, b) => Math.abs(a[0].bounds.x - at.bounds.x) - Math.abs(b[0].bounds.x - at.bounds.x))[0];
-  used.add(home(at)); path.push(at);
-  while (column) {
-    used.add(column);
-    const next = column.filter(item => open.includes(item));
-    if (!next.length) return path.length === open.length ? { path, column } : undefined;
-    if (next.length > 1) return undefined;
-    [at] = next; path.push(at);
-    const found = beside(at); if (found.length !== 1) return undefined;
-    [column] = found;
-  }
-  return undefined;
+  return walk(column, [at], new Set([home(at)]));
 }
-function openMenu(elements) {
+const listed = column => [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
+  .map(item => ({ name: item.name.slice(0, 200), ...(item.enabled === false ? { enabled: false } : {}), ...(item.toggleState === 'on' ? { toggleState: 'on' } : {}), ...(item.expandState === 'collapsed' ? { submenu: true } : {}) }));
+function openMenu(elements, related) {
   const items = once((elements ?? []).filter(item => item.controlType === 'MenuItem' && item.bounds && visible(item)));
   const open = items.filter(item => item.expandState === 'expanded');
-  if (!open.length || open.some(item => !item.name?.trim())) return undefined;
-  const deeper = open.length > 1 ? submenu(items, open) : undefined;
+  if (!open.length) {
+    const box = related?.available ? related.windows.find(item => item.kind === 'menu')?.bounds : undefined;
+    const inside = box ? items.filter(({ name, bounds: b }) => name?.trim() && b.x >= box.x && b.y >= box.y && b.x + b.width <= box.x + box.width && b.y + b.height <= box.y + box.height) : [];
+    return inside.length ? { name: 'right-click menu', items: listed(inside) } : undefined;
+  }
+  if (open.some(item => !item.name?.trim())) return undefined;
+  const deeper = submenu(items, open);
   if (open.length > 1 && !deeper) return undefined;
   const { y, height } = open[0].bounds, below = new Map(), above = new Map();
   for (const item of items) {
@@ -119,8 +134,7 @@ function openMenu(elements) {
   const longest = side => [...side.values()].sort((a, b) => b.length - a.length)[0] ?? [];
   const under = longest(below), over = longest(above), column = deeper?.column ?? (under.length ? under : over.length > 1 ? over : []);
   if (!column.length) return undefined;
-  return { name: (deeper?.path ?? open).map(item => item.name).join(' > ').slice(0, 200), items: [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
-    .map(item => ({ name: item.name.slice(0, 200), ...(item.enabled === false ? { enabled: false } : {}), ...(item.toggleState === 'on' ? { toggleState: 'on' } : {}), ...(item.expandState === 'collapsed' ? { submenu: true } : {}) })) };
+  return { name: (deeper?.path ?? open).map(item => item.name).join(' > ').slice(0, 200), items: listed(column) };
 }
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
 function closeButton(elements) {
@@ -163,8 +177,9 @@ function parseOrder({ app, windowId, windowTitle, steps } = {}) {
     if (step.waitMs !== undefined && (!Number.isInteger(step.waitMs) || step.waitMs < 0 || step.waitMs > ORDER_LIMITS.maxWaitMs)) throw fail('invalid_order', `${at}: waitMs is 0 to ${ORDER_LIMITS.maxWaitMs}.`);
     if (step.kind !== undefined && !USABLE.has(step.kind)) throw fail('invalid_order', `${at}: unknown kind.`);
     if (step.into !== undefined && (typeof step.into !== 'string' || !step.into)) throw fail('invalid_order', `${at}: into is a name.`);
+    if (step.button !== undefined && step.button !== 'right') throw fail('invalid_order', `${at}: button is "right" or left out.`);
     if (verb === 'key') parseAction({ type: 'press_key', key: value });
-    return { verb, value: verb === 'go' ? webAddress(value) : value, into: step.into, kind: step.kind, waitMs: step.waitMs ?? ORDER_LIMITS.waitMs };
+    return { verb, value: verb === 'go' ? webAddress(value) : value, into: step.into, kind: step.kind, button: step.button, waitMs: step.waitMs ?? ORDER_LIMITS.waitMs };
   });
 }
 
@@ -239,8 +254,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
       }
     }
   }
-  async function run({ verb, value, into, kind, waitMs }) {
-    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: inOpenMenu(target, look) ? 'invoke' : 'click', elementId: target.id }));
+  async function run({ verb, value, into, kind, button, waitMs }) {
+    if (verb === 'click') return onName(value, waitMs, { kind }, target => button ? { type: 'click', elementId: target.id, button } : { type: inOpenMenu(target, look) ? 'invoke' : 'click', elementId: target.id });
     if (verb === 'key' && /^alt\+f4$/i.test(value.replace(/\s/g, ''))) {
       // The system key is never sent: it goes to whatever is in front. The X belongs to this exact window.
       await settle();
@@ -263,7 +278,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       await settle();
       const { elements, accessibility } = await observe(true);
-      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements);
+      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows);
       return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, dialog?.accessibility ?? accessibility) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);

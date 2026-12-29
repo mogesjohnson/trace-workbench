@@ -15,7 +15,7 @@ Keep an explicit checklist of requested effects, their grounded action steps, ta
 
 ## Native observe and act
 
-**First choice: `trace_computer_do`, the whole order in one call.** When the host lists it and the names on screen are known or can be guessed, send every step at once instead of looking first. A model turn costs several seconds; a step costs about 0.3 s.
+**First choice: `trace_computer_do`, the whole order in one call.** When the host lists it and the names on screen are known or can be guessed, send every step at once instead of looking first. A model turn costs several seconds; a step costs about 0.3 s. For a right-click menu: `{ click: "name", button: "right" }`, then `{ click: "item" }` or `{ read: "*" }`.
 
 - Example: `{"app":"notepad","steps":[{"click":"Add New Tab"},{"wait":"Untitled"},{"type":"Hello"},{"click":"File"},{"click":"Page setup"},{"wait":"Orientation"}]}`. In a browser window: `{"windowId":"...","steps":[{"go":"https://en.wikipedia.org/"},{"type":"Grace Hopper","into":"Search Wikipedia"},{"key":"enter"},{"wait":"Early life"}]}`.
 - It starts or finds the window, opens and closes its own session and waits for each name. No doctor, list or look is needed before it. Close an open session first.
