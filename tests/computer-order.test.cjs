@@ -105,6 +105,33 @@ test('read gives the chosen entry of a closed drop-down list', async () => {
   assert.deepEqual(await read([{ ...list, expandState: 'expanded' }, row('r', '150%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
 });
 
+test('read * says complete only when nothing is left out', async () => {
+  const root = item('w', 'Setup', 'Window', { treeNodeId: 'n0' }), bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1', parentNodeId: 'n0' });
+  const plainOne = [root, bar, item('x', 'Close', 'Button', { parentNodeId: 'n1' }), item('t', 'Orientation', 'Text', { parentNodeId: 'n0' }), item('c', 'Cancel', 'Button', { parentNodeId: 'n0' })];
+  const complete = async (elements, truncated = false, offscreenOmitted = 0) => {
+    const c = fake({ screens: [elements] }), look = c.observe;
+    c.observe = async request => ({ ...await look(request), accessibility: { truncated, ...(offscreenOmitted ? { offscreenOmitted } : {}) } });
+    return (await run(c, [{ read: '*' }])).steps[0].complete;
+  };
+  assert.equal(await complete(plainOne), true);
+  assert.equal(await complete(plainOne, true), undefined);
+  assert.equal(await complete(plainOne, false, 2), undefined);
+  assert.equal(await complete([...plainOne, item('p', '', 'Pane', { parentNodeId: 'n0' })]), undefined);
+  assert.equal(await complete([...plainOne, item('r', '', 'RadioButton', { parentNodeId: 'n0' })]), undefined);
+  assert.equal(await complete([...plainOne, item('l', 'Row', 'ListItem', { parentNodeId: 'n0' })]), undefined);
+});
+
+test('alt+f4 presses the X of the window and never sends the key when there is one', async () => {
+  const bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1' }), x = item('x', 'Close', 'Button', { parentNodeId: 'n1' });
+  const c = fake({ screens: [[bar, x, item('y', 'Close')]], acts: [{ outcome: 'target_closed_after_dispatch' }] });
+  const result = await run(c, [{ key: 'alt+f4' }]);
+  assert.deepEqual([result.outcome, result.window.closed, result.steps[0].pressed], ['completed', true, 'Close button of the window']);
+  assert.deepEqual(c.log.filter(([verb]) => verb === 'click' || verb === 'press_key'), [['click', 'x']]);
+  const none = fake({ screens: [[item('y', 'Close')]] });
+  await run(none, [{ key: 'alt+f4' }]);
+  assert.deepEqual(none.log.filter(([verb]) => verb === 'click' || verb === 'press_key'), [['press_key', 'alt+f4']]);
+});
+
 test('a page is reported with its headings, and read * gives the text on screen', async () => {
   const page = [item('h', 'Example Domains', 'Text', { heading: true }), item('t', 'We provide a service.', 'Text'), item('u', 'Below', 'Text', { offscreen: true }), item('b', 'More')];
   const result = await run(fake({ screens: [page] }), [{ read: '*' }]);

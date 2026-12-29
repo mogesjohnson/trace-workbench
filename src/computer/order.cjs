@@ -56,6 +56,19 @@ function shownControls(elements) {
   const listed = (all.length <= ORDER_LIMITS.controls ? all : states.slice(0, ORDER_LIMITS.controls)).map(item => described(item, elements));
   return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.slice(0, 200) }) } : {};
 }
+// True only when everything Windows reports in the window has a name and is in the answer, so a further look would show no more.
+function allShown(elements, { truncated, offscreenOmitted } = {}) {
+  const list = elements ?? [], byNode = new Map(list.filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item])), parents = new Set(list.map(item => item.parentNodeId));
+  const framed = item => { for (let at = item, turn = 0; at && turn < 50; at = byNode.get(at.parentNodeId), turn += 1) if (at.controlType === 'TitleBar') return true; return false; };
+  const inside = list.filter(item => visible(item) && !framed(item) && !(item.treeNodeId !== undefined && parents.has(item.treeNodeId) && !USABLE.has(item.controlType)));
+  return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && inside.length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
+}
+// The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
+function closeButton(elements) {
+  const bars = new Set((elements ?? []).filter(item => item.controlType === 'TitleBar' && item.treeNodeId !== undefined).map(item => item.treeNodeId));
+  const hits = once((elements ?? []).filter(item => visible(item) && item.enabled !== false && item.controlType === 'Button' && bars.has(item.parentNodeId) && (item.automationId === 'Close' || item.name === 'Close')));
+  return hits.length === 1 ? hits[0] : undefined;
+}
 // Pages mark their headings, so a page can be told apart and quoted without a further look.
 function headings(elements) {
   return (elements ?? []).filter(item => item.heading === true && visible(item) && item.name).slice(0, ORDER_LIMITS.headings).map(item => item.name.slice(0, 200));
@@ -169,6 +182,12 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   }
   async function run({ verb, value, into, kind, waitMs }) {
     if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: inOpenMenu(target, look) ? 'invoke' : 'click', elementId: target.id }));
+    if (verb === 'key' && /^alt\+f4$/i.test(value.replace(/\s/g, ''))) {
+      // The system key is never sent: it goes to whatever is in front. The X belongs to this exact window.
+      await settle();
+      const target = closeButton((await observe(true)).elements);
+      if (target) { await act({ type: 'click', elementId: target.id }); return { pressed: 'Close button of the window' }; }
+    }
     if (verb === 'key') { await settle(); return act({ type: 'press_key', key: value }); }
     if (verb === 'type') {
       if (into === undefined) { await settle(); return act({ type: 'type_text', text: value }); }
@@ -184,8 +203,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
     if (verb === 'read' && value === '*') {
       await settle();
-      const { elements } = await observe(true);
-      return { title: String(window.title ?? '').slice(0, 200), ...shownText(elements), ...(BROWSERS.has(program(window)) ? {} : shownControls(elements)) };
+      const { elements, accessibility } = await observe(true);
+      return { title: String(window.title ?? '').slice(0, 200), ...shownText(elements), ...(BROWSERS.has(program(window)) ? {} : { ...shownControls(elements), ...(allShown(elements, accessibility) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
