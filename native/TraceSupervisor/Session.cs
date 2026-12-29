@@ -131,7 +131,8 @@ internal sealed class SupervisorSession : IDisposable
                             break;
                         case "close":
                             await Close();
-                            Reply(id, new { closed = true, cleanup = RecoveryStore.Read() is null ? "confirmed" : "unknown" });
+                            var pending = RecoveryStore.Read();
+                            Reply(id, new { closed = true, cleanup = pending is null ? "confirmed" : "unknown", phase = pending?.Phase, reason = pending?.Reason });
                             return;
                         default: throw new TraceError("invalid_request", "Unknown private supervisor operation.");
                     }

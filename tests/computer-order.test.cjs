@@ -106,3 +106,19 @@ test('a failed close stays an error and still says which steps are done', async 
     return true;
   });
 });
+
+test('through the server, a failed close names the native reason and still carries the step report', async t => {
+  const { Client, InMemoryTransport } = require('@modelcontextprotocol/client');
+  const { createComputerServer } = require('../src/computer/server.cjs');
+  const c = fake({ screens: [[item('a', 'File')]] });
+  c.closeSession = async () => { throw Object.assign(new Error('no'), { code: 'input_recovery_required', details: { native: { phase: 'quarantined', reason: 'foreground_changed' } } }); };
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  const server = createComputerServer({ controller: { doctor: async () => ({}), ...c, close: async () => {} } }); await server.connect(far);
+  const client = new Client({ name: 'order', version: '1.0.0' }); await client.connect(near);
+  t.after(async () => { await client.close(); await server.close(); });
+  const answer = await client.callTool({ name: 'trace_computer_do', arguments: { windowTitle: 'Test', steps: [{ click: 'File' }, { key: 'enter' }] } });
+  assert.equal(answer.isError, true);
+  assert.equal(answer.structuredContent.error.code, 'input_recovery_required');
+  assert.deepEqual(answer.structuredContent.error.native, { phase: 'quarantined', reason: 'foreground_changed' });
+  assert.deepEqual([answer.structuredContent.order.outcome, answer.structuredContent.order.steps.length], ['completed', 2]);
+});

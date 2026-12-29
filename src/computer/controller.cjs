@@ -26,6 +26,8 @@ function safeError(error) {
   if (error.details?.reason === 'not_in_observed_tree') result.reason = 'not_in_observed_tree';
   if (Array.isArray(error.cleanupCodes)) result.cleanupCodes = error.cleanupCodes
     .filter(code => typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)).slice(0, 8);
+  const native = error.details?.native; // why the native owner kept its lock: fixed words only
+  if (native) result.native = Object.fromEntries(['phase', 'reason'].filter(key => typeof native[key] === 'string' && /^[a-z_]{1,64}$/.test(native[key])).map(key => [key, native[key]]));
   const recovery = error.details?.recovery;
   if (recovery && typeof recovery.attempted === 'boolean') {
     result.recovery = { attempted: recovery.attempted };

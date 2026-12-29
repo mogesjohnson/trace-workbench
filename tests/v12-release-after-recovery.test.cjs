@@ -31,7 +31,7 @@ function supervisor({ exitOnClose = true } = {}) {
           let i;
           while ((i = buffered.indexOf('\n')) >= 0) {
             const message = JSON.parse(buffered.slice(0, i)); buffered = buffered.slice(i + 1);
-            const result = message.method === 'configure' ? { ready: true, version: 1, monitors: 1 } : { closed: true, cleanup: 'unknown' };
+            const result = message.method === 'configure' ? { ready: true, version: 1, monitors: 1 } : { closed: true, cleanup: 'unknown', phase: 'quarantined', reason: 'foreground_changed' };
             queueMicrotask(() => child.stdout.write(JSON.stringify({ id: message.id, result }) + '\n'));
           }
           done();
@@ -50,7 +50,11 @@ function supervisor({ exitOnClose = true } = {}) {
 test('M1: a cached release error still refuses while the durable recovery record is present', async () => {
   const { native, state } = supervisor();
   await native.acquire('s');
-  await assert.rejects(native.release('s'), { code: 'input_recovery_required' });
+  await assert.rejects(native.release('s'), error => {
+    assert.equal(error.code, 'input_recovery_required');
+    assert.deepEqual(error.details.native, { phase: 'quarantined', reason: 'foreground_changed' });
+    return true;
+  });
   assert.equal(native.child, null);
   await assert.rejects(native.release('s'), { code: 'input_recovery_required' });
   assert.equal(state.checks, 1, 'the retry re-checked durable state');
