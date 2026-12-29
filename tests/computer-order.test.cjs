@@ -75,6 +75,9 @@ test('terminals are refused, and go works only in a browser', async () => {
   assert.equal((await run(terminal, [{ click: 'File' }])).stopped.reason, 'protected_window');
   assert.deepEqual(terminal.log, [['launch', 'notepad']]);
   assert.equal((await run(fake({ screens: [[]] }), [{ go: 'https://example.com/' }])).stopped.reason, 'not_a_browser');
+  const browser = fake({ screens: [[]], processName: 'firefox' });
+  assert.equal((await run(browser, [{ go: 'https://example.com/' }])).outcome, 'completed');
+  assert.deepEqual(browser.log.slice(2, -1), [['press_key', 'ctrl+t'], ['type_text', 'https://example.com/'], ['press_key', 'delete'], ['press_key', 'enter']]);
 });
 
 test('read gives the chosen entry of a closed drop-down list', async () => {

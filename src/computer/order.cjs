@@ -141,8 +141,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
     if (verb === 'go') {
       if (!BROWSERS.has(program(window))) throw stop('not_a_browser', { outcome: 'not_dispatched' });
-      // A tab of its own: the page the person has open stays.
-      for (const action of [{ type: 'press_key', key: 'ctrl+t' }, { type: 'type_text', text: value }, { type: 'press_key', key: 'enter' }]) { await settle(); await act(action); }
+      // A tab of its own: the page the person has open stays. Delete drops the ending the browser may have added from its history.
+      for (const action of [{ type: 'press_key', key: 'ctrl+t' }, { type: 'type_text', text: value }, { type: 'press_key', key: 'delete' }, { type: 'press_key', key: 'enter' }]) { await settle(); await act(action); }
       return settle();
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
