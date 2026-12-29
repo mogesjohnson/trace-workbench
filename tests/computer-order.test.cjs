@@ -198,3 +198,11 @@ test('through the server, a failed close names the native reason and still carri
   assert.deepEqual(answer.structuredContent.error.native, { phase: 'quarantined', reason: 'foreground_changed' });
   assert.deepEqual([answer.structuredContent.order.outcome, answer.structuredContent.order.steps.length], ['completed', 2]);
 });
+
+test('read gives what a field holds, and a wait is not met by words that only stand in a field', async () => {
+  const width = item('w', 'Width', 'Edit', { value: '2304' }), long = item('n', 'Note', 'Edit', { value: 'x'.repeat(300) });
+  assert.deepEqual((await run(fake({ screens: [[width]] }), [{ read: 'Width' }])).steps[0].found, [{ name: 'Width', controlType: 'Edit', value: '2304' }]);
+  const all = (await run(fake({ screens: [[width, long]] }), [{ read: '*' }])).steps[0];
+  assert.deepEqual([all.controls[0].value, all.controls[1].value.length, all.complete], ['2304', 201, undefined]);
+  assert.equal((await run(fake({ screens: [[item('s', 'Search', 'Edit', { value: 'dogs' })]] }), [{ wait: 'dogs', waitMs: 100 }])).outcome, 'stopped');
+});

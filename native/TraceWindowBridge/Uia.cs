@@ -44,6 +44,8 @@ internal static partial class Program
         public string? AutomationId { get; set; }
         public string? ClassName { get; set; }
         public string? Value { get; set; }
+        // What a field holds, for the caller. Never set for a password field or anything inside one.
+        public string? FieldValue { get; set; }
         public string? ToggleState { get; set; }
         public bool? Selected { get; set; }
         public string? ExpandState { get; set; }
@@ -76,7 +78,7 @@ internal static partial class Program
         return request;
     }
     private static IUIAutomationCacheRequest NodeCache(int scope) => UiaCache(scope, UiaRuntimeId, UiaBounds, UiaControlType, UiaName, UiaEnabled, UiaAutomationId, UiaClassName,
-        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, IsSelected, ToggleState, UiaAriaRole);
+        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, IsSelected, ToggleState, UiaAriaRole, UiaPassword);
 
     private static string? Filled(string? value) => string.IsNullOrEmpty(value) ? null : value;
     private static string? SelectorName(string? value)
@@ -93,6 +95,12 @@ internal static partial class Program
         return $"{SelectorPrefixes.GetValueOrDefault(type, "elm")}-{(label is null ? "" : label + "-")}{((uint)hash).ToString("x8", CultureInfo.InvariantCulture)[4..8]}";
     }
 
+    private const int MaxFieldValue = 500;
+    private static readonly HashSet<string> ValueFields = ["Edit", "ComboBox", "Spinner", "Slider"];
+    // A cut value ends in an ellipsis, so it is not taken for the whole.
+    private static string? FieldText(string type, string? value) => value is null || !ValueFields.Contains(type) ? null
+        : value.Length > MaxFieldValue ? value[..MaxFieldValue] + "…" : value;
+
     private static UiaNode ReadNode(IUIAutomationElement element)
     {
         bool Has(int property) => element.GetCachedPropertyValue(property) is true;
@@ -101,7 +109,7 @@ internal static partial class Program
         var node = new UiaNode { Element = element, Type = id >= 0 && id < ControlTypes.Length ? ControlTypes[id] : $"Unknown({id + 50000})", Name = Filled(element.CachedName),
             AutomationId = Filled(element.CachedAutomationId), ClassName = Filled(element.CachedClassName), IsEnabled = element.CachedIsEnabled != 0, IsOffscreen = element.CachedIsOffscreen != 0,
             X = rect.Left, Y = rect.Top, Width = rect.Right - rect.Left, Height = rect.Bottom - rect.Top };
-        if (Has(HasValue)) node.Value = Filled(element.GetCachedPropertyValue(ValueValue) as string);
+        if (Has(HasValue) && !Has(UiaPassword)) node.Value = Filled(element.GetCachedPropertyValue(ValueValue) as string);
         if (Has(HasToggle)) node.ToggleState = element.GetCachedPropertyValue(ToggleState) switch { 0 => "off", 1 => "on", 2 => "indeterminate", _ => null };
         if (Has(HasExpand)) node.ExpandState = element.GetCachedPropertyValue(ExpandState) switch { 0 => "collapsed", 1 => "expanded", _ => null };
         // The level is left out: Firefox does not report it.
@@ -132,10 +140,14 @@ internal static partial class Program
                 if (child.GetCachedChildren() is { Length: > 0 } below) Count(below);
             }
         }
-        UiaNode Visit(IUIAutomationElement element, int level, int[] place)
+        UiaNode Visit(IUIAutomationElement element, int level, int[] place, bool secret)
         {
             if (all.Count >= MaxUiaNodes) throw NotServed("The UIA tree exceeds its node bound.");
             var node = ReadNode(element); all.Add(node);
+            // Only here, where every parent is known: the inner box of a password field may not say that it is one.
+            secret = secret || element.GetCachedPropertyValue(UiaPassword) is true;
+            if (secret) node.Value = null;
+            else if (element.GetCachedPropertyValue(HasValue) is true) node.FieldValue = FieldText(node.Type, element.GetCachedPropertyValue(ValueValue) as string);
             // Menu items of older Windows Forms programs have no RuntimeId. Their place below the nearest element
             // that has one names them; Recheck refuses such an id, so every use reads the whole tree again.
             if (element.GetCachedPropertyValue(UiaRuntimeId) is int[] own && own.Length > 0) place = own;
@@ -147,10 +159,10 @@ internal static partial class Program
             // Below the levels the caller asked for, a very large window is cut short instead of refused.
             if (level >= depth || (level >= needed && all.Count + count > MaxUiaNodes)) { node.HasMoreChildren = true; Count(children!); return node; }
             node.Children = new List<UiaNode>(count);
-            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1, [.. place, i]));
+            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1, [.. place, i], secret));
             return node;
         }
-        var root = Visit(top, 0, []);
+        var root = Visit(top, 0, [], false);
         // Those programs also report the items of an open menu as off screen, because they lie outside the menu bar, and
         // never say that the menu is open. It is when a drop-down is on screen that holds every one of its items.
         var dropDowns = root.Children?.Where(node => node.Type == "Menu" && !node.IsOffscreen && node.Width > 0 && node.Height > 0).ToList() ?? [];
@@ -245,7 +257,7 @@ internal static partial class Program
     }
     private static UiaNode Copy(UiaNode node, List<UiaNode>? children) => new()
     {
-        Element = node.Element, Selector = node.Selector, Type = node.Type, Name = node.Name, AutomationId = node.AutomationId, ClassName = node.ClassName, Value = node.Value,
+        Element = node.Element, Selector = node.Selector, Type = node.Type, Name = node.Name, AutomationId = node.AutomationId, ClassName = node.ClassName, Value = node.Value, FieldValue = node.FieldValue,
         ToggleState = node.ToggleState, Selected = node.Selected, ExpandState = node.ExpandState, Heading = node.Heading, IsEnabled = node.IsEnabled, IsOffscreen = node.IsOffscreen, IsInvokable = node.IsInvokable,
         X = node.X, Y = node.Y, Width = node.Width, Height = node.Height, Children = children,
     };

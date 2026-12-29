@@ -41,6 +41,8 @@ function elementItem(element) {
   if (typeof element.automationId === 'string' && element.automationId) item.automationId = element.automationId;
   if (typeof element.className === 'string' && element.className) item.className = element.className;
   if (element.heading === true) item.heading = true;
+  // Only the bridge gives this, and never for a password field; the engine's own `value` does not say what it came from.
+  if (typeof element.fieldValue === 'string') item.value = element.fieldValue;
   const secondaryActions = [];
   if (element.expandState === 'collapsed') secondaryActions.push('expand');
   if (element.expandState === 'expanded') secondaryActions.push('collapse');
@@ -1099,6 +1101,8 @@ class WinappBackend {
       // Its place and state are the current ones: the click goes to where the control is now.
       state.elements = known.elements.map(item => item === old[0] ? { ...item, ...now } : item);
     }
+    // What the fields held then may have been typed over since.
+    state.elements = state.elements?.map(({ value, ...item }) => item);
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it

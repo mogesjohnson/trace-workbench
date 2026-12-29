@@ -29,11 +29,12 @@ function matching(elements, name, { kind, types = USABLE } = {}) {
   const exact = able.filter(item => item.name === name);
   return exact.length ? exact : able.filter(item => item.name && plain(item.name) === plain(name));
 }
-// Looking harms nothing, so wait and read also accept a name that only contains the words.
+// Looking harms nothing, so wait and read also accept a name that only contains the words. What a field
+// holds does not count: words just typed into a search box would pass for the result.
 function containing(elements, words) {
-  const wanted = plain(words), shown = (elements ?? []).filter(item => visible(item) && (item.name || item.value));
+  const wanted = plain(words), shown = (elements ?? []).filter(item => visible(item) && item.name);
   const same = shown.filter(item => plain(item.name) === wanted);
-  return same.length ? same : shown.filter(item => plain(item.name).includes(wanted) || String(item.value ?? '').toLowerCase().includes(wanted));
+  return same.length ? same : shown.filter(item => plain(item.name).includes(wanted));
 }
 // A closed drop-down list that has no value of its own holds the chosen entry as its only row.
 function shownValue(item, elements) {
@@ -54,14 +55,14 @@ function shownControls(elements) {
   const shown = once((elements ?? []).filter(item => visible(item) && item.name && parents.get(item.parentNodeId)?.controlType !== 'TitleBar'));
   const states = shown.filter(item => STATEFUL.has(item.controlType)), all = shown.filter(item => STATEFUL.has(item.controlType) || item.controlType === 'Button');
   const listed = (all.length <= ORDER_LIMITS.controls ? all : states.slice(0, ORDER_LIMITS.controls)).map(item => described(item, elements));
-  return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.slice(0, 200) }) } : {};
+  return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.length > 200 ? `${item.value.slice(0, 200)}…` : item.value }) } : {};
 }
 // True only when everything Windows reports in the window has a name and is in the answer, so a further look would show no more.
 function allShown(elements, { truncated, offscreenOmitted } = {}) {
   const list = elements ?? [], byNode = new Map(list.filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item])), parents = new Set(list.map(item => item.parentNodeId));
   const framed = item => { for (let at = item, turn = 0; at && turn < 50; at = byNode.get(at.parentNodeId), turn += 1) if (at.controlType === 'TitleBar') return true; return false; };
   const inside = list.filter(item => visible(item) && !framed(item) && !(item.treeNodeId !== undefined && parents.has(item.treeNodeId) && !USABLE.has(item.controlType)));
-  return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && inside.length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
+  return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && inside.length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && !(item.value?.length > 200) && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
 }
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
 function closeButton(elements) {
