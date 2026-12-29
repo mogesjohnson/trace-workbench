@@ -41,3 +41,5 @@ The original [method library](../src/method/README.md) implements effect/step co
 The rules for an app that is already open in [packaged-applications.cjs](../src/method/packaged-applications.cjs) (bring it to the front, leave out cloaked frames, read the ID on a minimized frame, never touch a terminal or Claude) follow `start.rs` and `input.rs` of freefall (MIT). The code is written anew in JavaScript and C#; the list of protected program names is the same.
 
 The typing pace for Notepad in [TraceWindowBridge](../native/TraceWindowBridge/Program.cs) (one character per `SendInput` call, 15 ms apart) follows `keys.rs` of freefall (MIT), which measured that Notepad loses letters of a burst. The code is written anew in C#.
+
+The posted click for Windows Forms items in [TraceWindowBridge](../native/TraceWindowBridge/Uia.cs) (`FormsClick`) follows `win/input.rs` of the same project (MIT): a UI Automation invoke there returns only when the dialog it opens is closed.

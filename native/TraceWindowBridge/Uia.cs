@@ -335,7 +335,7 @@ internal static partial class Program
             var match = Exact(hwnd, pid, args);
             RefuseUnheard(match.Element);
             object? Pattern(int id) => match.Element.GetCurrentPattern(id);
-            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
+            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return FormsClick(match.Element, pid) is Action posted ? ("PostedClick", posted) : ("InvokePattern", invoke.Invoke);
             if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
             if (Pattern(10010) is IUIAutomationSelectionItemPattern choice) return ("SelectionItemPattern", choice.Select);
             if (Pattern(10005) is IUIAutomationExpandCollapsePattern expand) return ("ExpandCollapsePattern", expand.Expand);
@@ -345,7 +345,38 @@ internal static partial class Program
         try { call(); }
         catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for {pattern}; the effect is unknown."); }
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern, requestedAction = "auto",
-            performedAction = pattern switch { "InvokePattern" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
+            performedAction = pattern switch { "InvokePattern" or "PostedClick" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
+    }
+
+    // A Windows Forms item answers Invoke only when its own work is done: one that opens a dialog held
+    // the bridge, and every read after it, until the dialog was closed. Its click is posted instead, which
+    // waits for nothing and leaves the pointer alone. Null: not such an item, or its window is covered,
+    // blocked by a dialog, or a classic menu bar (outside the client area, where a posted click does nothing).
+    private static Action? FormsClick(IUIAutomationElement element, uint pid)
+    {
+        const int FrameworkId = 30024, NativeWindowHandle = 30020, BoundingRectangle = 30001, Enabled = 30010;
+        const uint BmClick = 0xF5, MouseMove = 0x200, LeftDown = 0x201, LeftUp = 0x202;
+        if (element.GetCurrentPropertyValue(FrameworkId) is not ("WinForm" or "" or null) || element.GetCurrentPropertyValue(Enabled) is not true) return null;
+        if (element.GetCurrentPropertyValue(BoundingRectangle) is not double[] { Length: 4 } box) return null;
+        var middle = new Point { X = (int)(box[0] + box[2] / 2), Y = (int)(box[1] + box[3] / 2) };
+        nint own = element.GetCurrentPropertyValue(NativeWindowHandle) is int handle ? handle : 0;
+        var target = own != 0 ? own : WindowFromPoint(middle);
+        var name = new char[256];
+        var kind = target == 0 ? "" : new string(name, 0, GetClassName(target, name, name.Length));
+        if (!kind.StartsWith("WindowsForms", StringComparison.Ordinal)) return null;
+        GetWindowThreadProcessId(target, out var owner);
+        if (owner != pid || !IsWindowEnabled(target) || !IsWindowEnabled(GetAncestor(target, 2 /* GA_ROOT */))) return null;
+        void Post(uint message, nint wide, nint place)
+        {
+            if (!PostMessage(target, message, wide, place)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (own != 0 && kind.Contains(".BUTTON.", StringComparison.OrdinalIgnoreCase)) return () => Post(BmClick, 0, 0);
+        // The place stays in this process's pixels: Windows turns posted mouse messages into those of a
+        // program it draws enlarged. Turned here as well, the click hit the menu item above.
+        if (WindowFromPoint(middle) != target || !ScreenToClient(target, ref middle) || !GetClientRect(target, out var inside)) return null;
+        if (middle.X < 0 || middle.Y < 0 || middle.X >= inside.Right || middle.Y >= inside.Bottom) return null;
+        nint at = (middle.Y << 16) | (middle.X & 0xFFFF);
+        return () => { Post(MouseMove, 0, at); Post(LeftDown, 1, at); Post(LeftUp, 0, at); };
     }
 
     // Gives the keyboard focus to one observed text field without the pointer, so a field that another

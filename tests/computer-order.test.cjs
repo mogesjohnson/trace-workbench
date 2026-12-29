@@ -114,6 +114,26 @@ test('a page is reported with its headings, and read * gives the text on screen'
   assert.deepEqual([long.steps[0].text.length, long.steps[0].cut, long.headings], [6000, true, undefined]);
 });
 
+test('a wait for words a finished page does not have ends early and brings the text of the page', async () => {
+  const words = [item('h', 'Serendipity', 'Text', { heading: true }), item('t', 'Horace Walpole made the word.', 'Text')];
+  const go = async (look, processName = 'firefox') => {
+    let time = 0, looks = 0; const c = fake({ screens: [words], processName }), seen = c.observe;
+    c.observe = async () => ({ ...await seen(), ...look(looks += 1) });
+    const result = await runOrder(c, { app: 'firefox', steps: [{ wait: 'coined by', waitMs: 15000 }] }, { now: () => time, sleep: async ms => { time += ms; } });
+    return { ...result, time };
+  };
+  const still = await go(() => ({}));
+  assert.deepEqual([still.stopped.reason, still.stopped.outcome, still.stopped.headings], ['name_not_found', 'not_dispatched', ['Serendipity']]);
+  assert.equal(still.stopped.text, 'Serendipity\nHorace Walpole made the word.');
+  assert.ok(still.time >= 3000 && still.time < 3200, String(still.time));
+  // A running counter is no change; a page still loading, changing words and other programs get the whole time.
+  assert.ok((await go(n => ({ elements: [...words, item('c', `${n} views`, 'Text')] }))).time < 3200);
+  assert.ok((await go(() => ({ accessibility: { pageLoading: true } }))).time >= 15000);
+  assert.ok((await go(n => ({ elements: [...words, item('c', 'x'.repeat(n), 'Text')] }))).time >= 15000);
+  const program = await go(() => ({}), 'notepad');
+  assert.ok(program.time >= 15000); assert.equal(program.stopped.text, undefined);
+});
+
 test('a failed close stays an error and still says which steps are done', async () => {
   const c = fake({ screens: [[item('a', 'File')]] });
   c.closeSession = async () => { throw Object.assign(new Error('no'), { code: 'input_recovery_required' }); };

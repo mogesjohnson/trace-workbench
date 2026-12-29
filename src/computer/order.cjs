@@ -5,7 +5,7 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, retries: 2, names: 30, reads: 10, headings: 10, pageText: 6000 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, retries: 2, names: 30, reads: 10, headings: 10, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
@@ -103,11 +103,19 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     window = look.window ?? window;
     return look;
   }
+  // Words that are not on a finished page will not come by waiting: when a web page has loaded and
+  // its text has stood still for a while, the wait ends early (a wrong guess cost 15 s). Figures
+  // are left out, so a running clock or counter does not count as a change.
   async function until(find, waitMs, all) {
-    const end = now() + waitMs;
-    for (;;) {
-      const hits = find((await observe(all)).elements);
+    const end = now() + waitMs, page = all && BROWSERS.has(program(window));
+    for (let before, since; ;) {
+      const { elements, accessibility } = await observe(all), hits = find(elements);
       if (hits.length === 1 || (all && hits.length) || now() >= end) return hits;
+      if (page) {
+        const state = accessibility?.pageLoading ? undefined : (elements ?? []).filter(visible).map(item => item.name ?? '').join('\n').replace(/\d+/g, '');
+        if (state === undefined || state !== before) { before = state; since = now(); }
+        else if (now() - since >= ORDER_LIMITS.stillMs) return hits;
+      }
       await sleep(ORDER_LIMITS.pollMs);
     }
   }
@@ -166,7 +174,9 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
     if (verb === 'read' && value === '*') { await settle(); return shownText((await observe(true)).elements); }
     const hits = await until(elements => containing(elements, value), waitMs, true);
-    if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements) });
+    // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
+    if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements),
+      ...(BROWSERS.has(program(window)) ? { headings: headings(look.elements), ...shownText(look.elements) } : {}) });
     if (verb === 'read') return { found: hits.slice(0, ORDER_LIMITS.reads).map(item => described(item, look.elements)) };
   }
   async function start() {
