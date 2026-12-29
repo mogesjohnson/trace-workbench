@@ -58,11 +58,12 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "start-menu", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
+            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); StartMenuSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
             if (args.Length == 1 && args[0] == "apps") { InstalledApplications(); return 0; }
+            if (args.Length == 1 && args[0] == "start-menu") { StartMenuApplications(); return 0; }
             if (args.Length > 0 && args[0] == "process") { ReadProcess(args); return 0; }
             if (args.Length > 0 && args[0] == "packaged") { ResolvePackage(args); return 0; }
             if (args.Length is >= 2 and <= 101 && args[0] == "packaged-identities") { PackagedIdentities(args); return 0; }

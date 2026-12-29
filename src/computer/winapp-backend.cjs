@@ -55,7 +55,7 @@ function duplicateGroup(element, keptParent) {
   return element.type === 'Group' && keptParent?.type === 'Group' && typeof element.name === 'string' && element.name !== ''
     && element.name === keptParent.name && ['expanded', 'collapsed'].includes(element.expandState) && element.expandState === keptParent.expandState;
 }
-const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/StartMenu.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
 
 // Bridge answers given before any effect, for which the pinned engine is asked instead.
 const SAFE_READS = new Set(['tree', 'root', 'focus']);
@@ -435,7 +435,7 @@ class WinappBackend {
   async bridge(verb, window, signal, parameters = []) {
     const pointer = ['click', 'wheel', 'drag', 'keys'].includes(verb);
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
-    const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
+    const standalone = ['info', 'apps', 'start-menu', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
     const mutating = verb === 'activate' || verb === 'invoke' || Object.hasOwn(ELEMENT_VERBS, verb) || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });

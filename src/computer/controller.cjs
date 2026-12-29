@@ -8,6 +8,7 @@ const { version: packageVersion } = require('../../package.json');
 const { schema: skillBundleSchema } = require('../../skills/trace-computer-use/manifest.json');
 const { SUPERVISOR_VERSION } = require('./supervisor.cjs');
 const { DesktopLease } = require('./lease.cjs');
+const { chooseStartMenu } = require('./start-menu.cjs');
 const { ActivityIndicator } = require('./activity-indicator.cjs');
 const { parseAction, validateAction, actionSupport, compactSupport, coordinateContract } = require('./action-contract.cjs');
 const { createObservationMetrics, measure, count } = require('./observation-metrics.cjs');
@@ -280,7 +281,7 @@ const ownsModal = (owner, window) => window.ownerWindowId === owner.id && window
   && window.processCreationTime === owner.processCreationTime && !listingNoise(window) && window.identity?.available !== false;
 const modalSummary = window => ({ windowId: window.id, title: listedWindow(window).title, width: window.bounds?.width ?? null, height: window.bounds?.height ?? null });
 // Launch names come from the App Paths catalog: an EXE name, `.exe` optional, without a path or URI.
-const LAUNCH_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}$/;
+const LAUNCH_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._+\-()&',]{0,63}$/u;
 const launchName = value => String(value).toLowerCase().replace(/\.exe$/, '');
 // Live 2026-11-03: a window listing takes about 0.7 s and a handed-off window can take several
 // seconds to appear, so launch uses the launcher's largest allowed deadline.
@@ -301,6 +302,12 @@ function packagedTarget(app) {
   if (AUMID.test(app)) return { aumid: app, name: app.toLowerCase() };
   const known = PACKAGED_NAMES.get(app.toLowerCase());
   return known ? { aumid: known, name: app.toLowerCase() } : null;
+}
+
+async function startMenuEntry(catalog, wanted, unverified, signal) {
+  // The match is asked per row; the choice needs the whole list, so it is made on the names first.
+  const listed = await catalog.discover({ signal, source: 'start-menu', match: row => launchName(row.name) === wanted || launchName(path.win32.basename(row.executable)) === wanted });
+  return chooseStartMenu(listed, wanted, { unverified });
 }
 
 function createComputerController(options = {}) {
@@ -874,10 +881,12 @@ function createComputerController(options = {}) {
         if (uncertainLaunches.has(wanted)) throw fail('application_already_attempted', 'The last launch of this app had an unknown outcome. List windows instead of relaunching.');
         const catalog = createApplications();
         const listed = await catalog.discover({ signal, match: row => launchName(row.name) === wanted });
-        const matches = listed.applications.filter(item => launchName(item.name) === wanted);
-        if (!matches.length) throw fail('unknown_application', listed.skipped
-          ? 'This app is registered, but its EXE cannot be verified (packaged apps under WindowsApps may be unreadable).'
-          : 'No App Paths registration has this name.');
+        let matches = listed.applications.filter(item => launchName(item.name) === wanted);
+        if (!matches.length) {
+          const found = await startMenuEntry(catalog, wanted, listed.skipped > 0, signal);
+          if (found.aumid) return launchPackaged({ aumid: found.aumid, name: wanted }, signal);
+          matches = [found];
+        }
         if (matches.length > 1) throw fail('ambiguous_application', 'Several registered EXEs have this name.');
         const result = await catalog.launch(matches[0].appId, { signal });
         if (result.outcome === 'unknown') uncertainLaunches.add(wanted);
