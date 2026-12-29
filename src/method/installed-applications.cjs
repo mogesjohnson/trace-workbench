@@ -8,6 +8,8 @@ const fail = (code, message) => { throw Object.assign(new Error(message), { code
 const canonical = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
 // Where a program's registration is read: the bridge verb of each source.
 const SOURCES = Object.freeze({ 'app-paths': 'apps', 'start-menu': 'start-menu' });
+// A shell page that explorer.exe shows. The bridge only names the page; its argument is fixed here.
+const PAGES = Object.freeze({ 'control-panel': 'shell:::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 
 function createInstalledApplications({ backend = new WinappBackend(), lease = backend.supervisor,
@@ -42,9 +44,10 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
       for (const row of native.applications) {
         signal?.throwIfAborted();
         if (!row || typeof row.name !== 'string' || typeof row.registration !== 'string' || row.registration.length > 1024) fail('invalid_app_catalog', 'Malformed registration evidence.');
+        if (row.page !== undefined && !Object.hasOwn(PAGES, row.page)) fail('invalid_app_catalog', 'Malformed registration evidence.');
         if (match && !match(row)) continue;
         let actual; try { actual = await file(row.executable); } catch { skipped++; continue; }
-        const appId = `app:${digest(canonical(actual.executable) + ':' + actual.fingerprint)}`;
+        const appId = `app:${digest(canonical(actual.executable) + ':' + actual.fingerprint + (row.page ? ':' + row.page : ''))}`;
         if (next.has(appId)) continue;
         windows ??= await backend.listWindows({ signal });
         const related = [];
@@ -52,7 +55,7 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
           if (!window.processCreationTime || !window.executable) continue;
           try { if (canonical(await fs.realpath(window.executable)) === canonical(actual.executable)) related.push({ ...window }); } catch { /* Unreadable path cannot establish an app relationship. */ }
         }
-        next.set(appId, { appId, name: row.name.slice(0, 512), source, ...actual, registration: row.registration,
+        next.set(appId, { appId, name: row.name.slice(0, 512), source, ...actual, ...(row.page ? { page: row.page } : {}), registration: row.registration,
           registeredPath: row.executable, windows: related, verification: 'canonical-regular-exe' });
       }
       apps = next;
@@ -71,7 +74,7 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
     busy = true; const owner = randomUUID(); let acquired = false, child, result, deadline;
     try {
       await verify(); const app = apps.get(appId), native = inventory(await backend.bridge(SOURCES[app.source], null, signal));
-      if (!native.applications.some(row => row.registration === app.registration && row.executable === app.registeredPath)) fail('application_changed', 'Registration changed before launch.');
+      if (!native.applications.some(row => row.registration === app.registration && row.executable === app.registeredPath && row.page === app.page)) fail('application_changed', 'Registration changed before launch.');
       const actual = await file(app.registeredPath);
       if (canonical(actual.executable) !== canonical(app.executable) || actual.fingerprint !== app.fingerprint) fail('application_changed', 'Executable changed before launch.');
       await lease.acquire(owner); acquired = true; await lease.assert(owner);
@@ -86,7 +89,7 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
       active.throwIfAborted(); attempted.add(appId);
       // Detached: Node on Windows holds every other child in a job that ends with Node, so the
       // program the user asked for would close together with TRACE.
-      child = spawnImpl(app.executable, [], { detached: true, shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
+      child = spawnImpl(app.executable, app.page ? [PAGES[app.page]] : [], { detached: true, shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
       child.on('error', () => {});
       let exited = false; const exit = new Promise(resolve => child.once('exit', () => { exited = true; resolve(); }));
       await new Promise((resolve, reject) => {

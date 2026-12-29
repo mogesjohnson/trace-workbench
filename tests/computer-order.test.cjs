@@ -291,3 +291,36 @@ test('read * covers an open dialog inside the window and leaves out the controls
   assert.equal(await complete({ truncated: false, offscreenOmitted: 3, offscreenUnder: { w: 2 } }), undefined);
   assert.equal(await complete({ truncated: false, hierarchy: [{ nodeId: 'h', parentNodeId: 'd', name: 'Hint', controlType: 'Text' }] }), undefined);
 });
+
+// Two windows of one program: a click on "Properties" in the first opens the second (or another window comes forward).
+function twoWindows(second) {
+  const first = { id: '7', title: 'Folder', processName: 'explorer', pid: 5, processCreationTime: 'a' }, log = [];
+  let front = '7', at, shown = [first, ...(second.old ? [second] : [])];
+  const at7 = [item('p', 'Properties', 'MenuItem'), item('q', 'Refresh')], at8 = [item('ok', 'OK'), item('s', 'Size: 6 bytes', 'Text')];
+  return { log,
+    listWindows: async () => ({ windows: shown.map(window => ({ ...window, foreground: window.id === front })) }),
+    openSession: async ({ windowId }) => { log.push(['open', windowId]); at = windowId; front = windowId; return { sessionId: windowId, window: shown.find(window => window.id === windowId) }; },
+    observe: async () => ({ observationId: 'o', window: shown.find(window => window.id === at), elements: at === '7' ? at7 : at8, targetState: { foreground: front === at } }),
+    act: async ({ action }) => {
+      log.push([action.type, action.elementId ?? action.key]);
+      if (action.elementId === 'p') { shown = [first, second]; front = second.id; }
+      if (action.elementId === 'ok') { shown = [first]; front = '7'; return { outcome: 'target_closed_after_dispatch' }; }
+      return { outcome: 'completed' };
+    },
+    closeSession: async ({ sessionId }) => { log.push(['close', sessionId]); } };
+}
+const properties = { id: '8', title: 'alpha.txt Properties', processName: 'explorer', pid: 5, processCreationTime: 'a' };
+test('an order goes on in the window its own step opened, says so, and comes back when it closes', async () => {
+  const c = twoWindows(properties);
+  const result = await runOrder(c, { windowId: '7', steps: [{ click: 'Properties' }, { read: 'size' }, { click: 'OK' }, { click: 'Refresh' }] }, { sleep: async () => {} });
+  assert.equal(result.outcome, 'completed');
+  assert.deepEqual(result.opened, [{ step: 1, id: '8', title: 'alpha.txt Properties' }]);
+  assert.deepEqual(c.log, [['open', '7'], ['click', 'p'], ['close', '7'], ['open', '8'], ['click', 'ok'], ['close', '8'], ['open', '7'], ['click', 'q'], ['close', '7']]);
+});
+test('a window that was there before, or of another process, is never taken over', async () => {
+  for (const other of [{ ...properties, old: true }, { ...properties, pid: 6 }, { ...properties, processCreationTime: 'b' }]) {
+    const c = twoWindows(other), result = await runOrder(c, { windowId: '7', steps: [{ click: 'Properties' }, { click: 'Refresh' }] }, { sleep: async () => {} });
+    assert.equal(result.opened, undefined);
+    assert.deepEqual(c.log.filter(([what]) => what === 'open'), [['open', '7']]);
+  }
+});

@@ -5,7 +5,7 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, openMs: 1500, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs', 'button'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
@@ -197,9 +197,31 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   let steps;
   try { steps = parseOrder(order); } catch (error) { error.details = { ...error.details, outcome: 'not_dispatched' }; throw error; }
   const started = now(), done = [], options = { signal };
-  let session, look, window;
+  let session, look, window, before, acted = 0, at = 0;
+  const parents = [], opened = [];
   const stop = (reason, more = {}) => Object.assign(fail(reason, reason), { stop: { reason, ...more } });
   const names = (elements, types = USABLE) => [...new Set((elements ?? []).filter(item => visible(item) && types.has(item.controlType) && item.name).map(item => item.name.slice(0, 80)))].slice(0, ORDER_LIMITS.names);
+  async function enter(target) {
+    const old = session; session = undefined;
+    if (old) { try { await controller.closeSession({ sessionId: old.sessionId }); } catch (error) { session = old; throw error; } }
+    session = await controller.openSession({ windowId: target.id }, options);
+    window = session.window ?? target;
+  }
+  // A step can open a window of its own (Properties of a file), and the next step means that one. Only a window that was not
+  // there before the order, of the very same process and in front, is taken; one the person brings forward never is.
+  async function openedWindow() {
+    const end = now() + ORDER_LIMITS.openMs;
+    for (;;) {
+      signal?.throwIfAborted();
+      let listed; try { ({ windows: listed } = await controller.listWindows({ ...options, verbose: true })); } catch (error) { if (signal?.aborted) throw error; return undefined; }
+      const front = (listed ?? []).find(item => item.foreground);
+      if (front?.id === window.id) return undefined;
+      // Another window can be in front for a moment while the new one is still being made, so only the time ends the search.
+      if (front?.title && !before.windows.has(front.id) && front.pid === before.pid && front.processCreationTime === before.created) return front;
+      if (now() >= end) return undefined;
+      await sleep(ORDER_LIMITS.pollMs);
+    }
+  }
   async function observe(all = false) {
     signal?.throwIfAborted();
     if (now() - started > ORDER_LIMITS.totalMs) throw stop('order_time_over');
@@ -207,6 +229,14 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     look = await controller.observe(request, options);
     // A dialog blocks its owner, so the rest of the order can only mean the dialog.
     if (look.ownedModal) look = await controller.observe({ ...request, followModal: true }, options);
+    else if (acted && before && look.targetState?.foreground === false) {
+      const step = acted, next = await openedWindow(); acted = 0;
+      if (next) {
+        const parent = window; await enter(next); parents.push(parent); before.windows.add(next.id);
+        opened.push({ step, id: next.id, title: String(next.title).slice(0, 200) });
+        return observe(all);
+      }
+    }
     window = look.window ?? window;
     return look;
   }
@@ -237,7 +267,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
   }
   async function act(action) {
-    let result;
+    let result; acted = at;
     try { result = await controller.act({ sessionId: session.sessionId, observationId: look.observationId, action, returnObservation: 'none' }, options); }
     catch (error) {
       if (signal?.aborted) throw error;
@@ -310,16 +340,20 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (found.length !== 1) throw stop(found.length ? 'window_not_single' : 'window_not_found', { outcome: 'not_dispatched', windows: found.slice(0, 10) });
     [window] = found;
     if (KEEP_OUT.has(program(window))) throw stop('protected_window', { outcome: 'not_dispatched' });
-    session = await controller.openSession({ windowId: window.id }, options);
-    window = session.window ?? window;
+    try {
+      const listed = (await controller.listWindows({ ...options, verbose: true })).windows ?? [], own = listed.find(item => item.id === window.id);
+      if (own?.pid && own.processCreationTime) before = { windows: new Set(listed.map(item => item.id)), pid: own.pid, created: own.processCreationTime };
+    } catch (error) { if (signal?.aborted) throw error; }
+    await enter(window);
   }
 
-  let stopped, closeError, at = 0;
+  let stopped, closeError;
   try {
     await start();
     for (const step of steps) {
       at += 1;
       const began = now();
+      if (session.gone && parents.length) await enter(parents.pop());
       if (session.gone) throw stop('window_closed', { outcome: 'not_dispatched' });
       const result = await run(step);
       done.push({ step: at, [step.verb]: step.value.slice(0, 80), ms: now() - began, ...result });
@@ -334,7 +368,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (closeError && signal?.aborted) throw closeError;
   }
   const report = { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
-    ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
+    ...(opened.length ? { opened } : {}), ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
   // A failed close stays an error, for no further input is safe; the steps already done go with it.
   if (closeError) throw Object.assign(closeError, { order: report });
   return report;

@@ -12,6 +12,11 @@ test('a Start menu entry is chosen by its shown name first, then by its file nam
   assert.equal(chooseStartMenu(list, 'msinfo32').appId, 'msinfo32.exe');
   assert.equal(chooseStartMenu(list, 'notes').appId, 'other.exe');
 });
+test('Control Panel is found by its shown name, and explorer still means File Explorer alone', () => {
+  const list = listed([{ ...app('Control Panel', 'explorer.exe', 'page'), page: 'control-panel' }, app('File Explorer', 'explorer.exe', 'files')]);
+  assert.equal(chooseStartMenu(list, 'control panel').appId, 'page');
+  assert.equal(chooseStartMenu(list, 'explorer').appId, 'files');
+});
 test('two different programs of one name are refused, the same program twice is not', () => {
   assert.equal(code(listed([app('Tool', 'a.exe'), app('Tool', 'b.exe')]), 'tool'), 'ambiguous_application');
   assert.equal(code(listed([app('Tool', 'a.exe'), app('Tool', 'a.exe')]), 'tool'), null);
@@ -22,7 +27,7 @@ test('terminals, Claude, uninstallers and entries that are no plain program neve
     assert.equal(code(listed([entry]), entry.name.toLowerCase()), 'protected_window', entry.name);
   assert.equal(code(listed([], [{ name: 'Terminal', kind: 'store', aumid: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe!App' }]), 'terminal'), 'protected_window');
   assert.equal(code(listed([app('Uninstall Tool', 'unins000.exe')]), 'uninstall tool'), 'application_unsupported');
-  for (const kind of ['arguments', 'console', 'other']) assert.equal(code(listed([], [{ name: 'Thing', kind }]), 'thing'), 'application_unsupported');
+  for (const kind of ['arguments', 'console', 'administrator', 'other']) assert.equal(code(listed([], [{ name: 'Thing', kind }]), 'thing'), 'application_unsupported');
 });
 test('a near name is offered and never chosen', () => {
   const list = listed([app('System Information', 'msinfo32.exe'), app('Claude Information', 'claude.exe')]);

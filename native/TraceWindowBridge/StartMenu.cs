@@ -13,6 +13,11 @@ internal static partial class Program
     // File Explorer's entry points to a shell folder ("::{...}"), not to a program. Its id is the same in every language,
     // and its program is always the Windows folder's own explorer.exe.
     private const string FileExplorerId = "Microsoft.Windows.Explorer";
+    // Control Panel's entry is a shell folder too; explorer.exe shows it when given that folder (the caller holds the argument).
+    private const string ControlPanelId = "Microsoft.Windows.ControlPanel", ControlPanelFolder = "::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}";
+    private static bool IsControlPanel(string id, string? target) => id == ControlPanelId && string.Equals(target, ControlPanelFolder, StringComparison.OrdinalIgnoreCase);
+    // Task Manager starts itself again as administrator, and such a window takes no input from here.
+    private static readonly string TaskManager = Path.Combine(Environment.SystemDirectory, "taskmgr.exe");
     private static string? StartMenuTarget(string id, string? target) => id == FileExplorerId && (string.IsNullOrEmpty(target) || target.StartsWith("::{", StringComparison.Ordinal))
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe") : target;
 
@@ -20,14 +25,16 @@ internal static partial class Program
     {
         executable = null;
         if (PackagedId.IsMatch(id)) return "store";
-        var path = RegisteredExecutable(StartMenuTarget(id, target));
+        var page = IsControlPanel(id, target);
+        var path = RegisteredExecutable(StartMenuTarget(page ? FileExplorerId : id, target));
         if (path is null) return "other";
+        if (string.Equals(path, TaskManager, StringComparison.OrdinalIgnoreCase)) return "administrator";
         if (!string.IsNullOrWhiteSpace(arguments)) return "arguments";
         var kind = windowed(path);
         if (kind is null) return "other";
         if (kind == false) return "console";
         executable = path;
-        return "program";
+        return page ? "control-panel" : "program";
     }
     // null: missing or unreadable. false: a console program, which would open in a terminal.
     private static bool? IsWindowedProgram(string path)
@@ -50,6 +57,9 @@ internal static partial class Program
             || StartMenuKind("x", "C:\\Trace fixture\\app.exe", null, missing, out exe) != "other" || exe is not null
             || StartMenuKind("x", "\\\\server\\app.exe", null, gui, out exe) != "other" || exe is not null
             || StartMenuKind(FileExplorerId, "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", null, gui, out exe) != "program" || exe is null || !exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)
+            || StartMenuKind(ControlPanelId, ControlPanelFolder, null, gui, out exe) != "control-panel" || exe is null || !exe.EndsWith("\\explorer.exe", StringComparison.OrdinalIgnoreCase)
+            || StartMenuKind(ControlPanelId, "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", null, gui, out exe) != "other" || exe is not null
+            || StartMenuKind("x", TaskManager, "/7", gui, out exe) != "administrator" || exe is not null
             || StartMenuKind("Trace.Fixture.Other", "::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", null, gui, out exe) != "other" || exe is not null
             || StartMenuKind("Trace.Fixture_8wekyb3d8bbwe!App", null, null, gui, out exe) != "store" || exe is not null)
             throw new BridgeException("selftest_failed", "Start menu entries were not told apart without the shell or a launch.");
@@ -76,6 +86,7 @@ internal static partial class Program
                     var kind = StartMenuKind(id, packaged ? null : item.ExtendedProperty("System.Link.TargetParsingPath") as string,
                         packaged ? null : item.ExtendedProperty("System.Link.Arguments") as string, IsWindowedProgram, out string? executable);
                     if (kind == "program") programs.Add(new { name, executable, registration = "Start menu/" + id });
+                    else if (kind == "control-panel") programs.Add(new { name, executable, registration = "Start menu/" + id, page = kind });
                     else others.Add(new { name, kind, aumid = kind == "store" ? id : null });
                 }
             }

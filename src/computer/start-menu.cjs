@@ -8,10 +8,12 @@ const plain = value => String(value ?? '').trim().toLowerCase().replace(/\.exe$/
 const KEPT_OUT = new Set(['windowsterminal', 'wt', 'openconsole', 'conhost', 'cmd', 'powershell', 'powershell_ise', 'pwsh', 'claude', 'wsl', 'mintty', 'bash', 'git-bash', 'git-cmd']);
 const REASONS = {
   arguments: 'This Start menu entry starts its program with arguments, which launch does not pass on.',
+  administrator: 'Task Manager runs as administrator: its window takes no input from here and stops all other work while it is in front. It was not started.',
   console: 'This Start menu entry is a console program and would open in a terminal.',
   other: 'This Start menu entry is no local program (a document, a web address or a system page).',
 };
-const fileName = entry => plain(path.win32.basename(entry.executable ?? ''));
+// Explorer.exe also shows a page such as Control Panel; that file name means File Explorer alone.
+const fileName = entry => entry.page ? '' : plain(path.win32.basename(entry.executable ?? ''));
 function keptOut(entry) {
   const name = plain(entry.name), target = `${name} ${fileName(entry)} ${String(entry.aumid ?? '').toLowerCase()}`;
   if (name.startsWith('uninstall') || /(^|\s)unins/.test(target)) return 'uninstaller';
