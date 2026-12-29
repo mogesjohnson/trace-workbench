@@ -84,7 +84,9 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
       deadline = AbortSignal.timeout(timeoutMs);
       const active = AbortSignal.any([held, deadline]);
       active.throwIfAborted(); attempted.add(appId);
-      child = spawnImpl(app.executable, [], { shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
+      // Detached: Node on Windows holds every other child in a job that ends with Node, so the
+      // program the user asked for would close together with TRACE.
+      child = spawnImpl(app.executable, [], { detached: true, shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
       child.on('error', () => {});
       let exited = false; const exit = new Promise(resolve => child.once('exit', () => { exited = true; resolve(); }));
       await new Promise((resolve, reject) => {
