@@ -7,14 +7,14 @@ const { runOrder, parseOrder } = require('../src/computer/order.cjs');
 const box = { x: 1, y: 1, width: 10, height: 10 };
 const item = (id, name, controlType = 'Button', more = {}) => ({ id, name, controlType, enabled: true, bounds: box, ...more });
 // Each screen is a list of elements; a click on an id listed in `leads` shows the next one.
-function fake({ screens, leads = {}, processName = 'notepad', acts = [] }) {
+function fake({ screens, leads = {}, processName = 'notepad', acts = [], popup }) {
   const log = [], window = { id: '7', title: 'Test', processName };
   let screen = 0, looks = 0;
   return { log,
     launch: async ({ app }) => { log.push(['launch', app]); return { outcome: 'launched', windows: [window] }; },
     listWindows: async () => ({ windows: [window] }),
     openSession: async () => { log.push(['open']); return { sessionId: 's', window }; },
-    observe: async () => ({ observationId: `o${looks += 1}`, window, elements: screens[screen] }),
+    observe: async () => ({ observationId: `o${looks += 1}`, window, elements: screens[screen], ...(popup ? { relatedWindows: { windows: [{ className: popup }] } } : {}) }),
     act: async ({ action }) => {
       log.push([action.type, action.elementId ?? action.text ?? action.key]);
       const next = acts.shift();
@@ -57,11 +57,21 @@ test('a missing or double name stops with nothing sent and the names on screen',
   assert.deepEqual(kind.log[2], ['click', 'b']);
 });
 
-test('an item of an open menu is invoked, the menu itself and a submenu are clicked', async () => {
+test('an item of an open WinUI menu is invoked, the menu itself, a submenu and every other menu are clicked', async () => {
   const file = expandState => item('a', 'File', 'MenuItem', { expandState }), page = item('b', 'Page setup', 'MenuItem'), recent = item('r', 'Recent', 'MenuItem', { expandState: 'collapsed' });
-  const c = fake({ screens: [[file('collapsed')], [file('expanded'), page, recent]], leads: { a: 1 } });
-  assert.equal((await run(c, [{ click: 'File' }, { click: 'Recent' }, { click: 'Page setup' }])).outcome, 'completed');
-  assert.deepEqual(c.log.slice(2, -1), [['click', 'a'], ['click', 'r'], ['invoke', 'b']]);
+  for (const [popup, verb] of [['Microsoft.UI.Content.PopupWindowSiteBridge', 'invoke'], ['WindowsForms10.Window.20808', 'click'], ['#32768', 'click'], [undefined, 'click']]) {
+    const c = fake({ screens: [[file('collapsed')], [file('expanded'), page, recent]], leads: { a: 1 }, popup });
+    assert.equal((await run(c, [{ click: 'File' }, { click: 'Recent' }, { click: 'Page setup' }])).outcome, 'completed');
+    assert.deepEqual(c.log.slice(2, -1), [['click', 'a'], ['click', 'r'], [verb, 'b']]);
+  }
+});
+
+test('one element listed twice counts once, two elements with one name still stop the order', async () => {
+  const open = item('b', 'Open', 'MenuItem'), other = { ...item('c', 'Open', 'MenuItem'), bounds: { x: 900, y: 900, width: 20, height: 20 } };
+  const twice = fake({ screens: [[open, { ...open }]] });
+  assert.equal((await run(twice, [{ click: 'Open' }])).outcome, 'completed');
+  const two = await run(fake({ screens: [[open, other]] }), [{ click: 'Open', waitMs: 0 }]);
+  assert.equal(two.stopped.reason, 'name_not_single');
 });
 
 test('a refused step is tried again, a step with an unknown outcome never is', async () => {

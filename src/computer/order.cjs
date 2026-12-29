@@ -20,8 +20,11 @@ const plain = name => String(name ?? '').replace(/\t.*$/, '').replace(/\s*\((?:(
   .replace(/&(?=\S)/g, '').replace(/\s*(?:\.{3}|\u2026)\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
 const visible = item => item.offscreen !== true && !(item.bounds && (item.bounds.width <= 0 || item.bounds.height <= 0));
 
+// Windows can list one element twice, by two paths (an item of an open MenuStrip menu): same id, same place. Two elements never share both.
+const once = items => items.filter((item, at) => items.findIndex(other => other.id === item.id && JSON.stringify(other.bounds) === JSON.stringify(item.bounds)) === at);
+
 function matching(elements, name, { kind, types = USABLE } = {}) {
-  const able = (elements ?? []).filter(item => visible(item) && item.enabled !== false && types.has(item.controlType) && (!kind || item.controlType === kind));
+  const able = once((elements ?? []).filter(item => visible(item) && item.enabled !== false && types.has(item.controlType) && (!kind || item.controlType === kind)));
   const exact = able.filter(item => item.name === name);
   return exact.length ? exact : able.filter(item => item.name && plain(item.name) === plain(name));
 }
@@ -60,8 +63,10 @@ function webAddress(text) {
 }
 // Notepad's open menu took a mouse click on an item and did nothing (17 of 17 in a window with many tabs), at rest too.
 // An item without a submenu is therefore invoked; the menu's own entry (File) and submenus keep the click.
-const inOpenMenu = (target, elements) => target.controlType === 'MenuItem' && target.expandState === undefined
-  && (elements ?? []).some(item => item.controlType === 'MenuItem' && item.expandState === 'expanded');
+// Only there: in a Windows Forms menu an invoke does not return until the dialog it opens is closed again.
+const inOpenMenu = (target, look) => target.controlType === 'MenuItem' && target.expandState === undefined
+  && (look.relatedWindows?.windows ?? []).some(item => item.className?.startsWith('Microsoft.UI.Content.'))
+  && (look.elements ?? []).some(item => item.controlType === 'MenuItem' && item.expandState === 'expanded');
 
 // The whole order is checked before the first step, so a slip in step 5 leaves nothing half done.
 function parseOrder({ app, windowId, windowTitle, steps } = {}) {
@@ -145,7 +150,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
   }
   async function run({ verb, value, into, kind, waitMs }) {
-    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: inOpenMenu(target, look.elements) ? 'invoke' : 'click', elementId: target.id }));
+    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: inOpenMenu(target, look) ? 'invoke' : 'click', elementId: target.id }));
     if (verb === 'key') { await settle(); return act({ type: 'press_key', key: value }); }
     if (verb === 'type') {
       if (into === undefined) { await settle(); return act({ type: 'type_text', text: value }); }
