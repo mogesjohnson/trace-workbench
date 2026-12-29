@@ -397,6 +397,8 @@ test('an item of an open Windows Forms menu may be clicked inside its own drop-d
     return backend.assertNoOwnPopup(window, undefined, [{ x: 60, y: 50 }], target, null, siblings).then(id => id, error => error.code);
   };
   assert.equal(await run(), '99');
+  assert.equal(await run({ type: 'Menu' }), '99', 'older programs name it a Menu');
+  assert.equal(await run({ type: 'Menu', popup: { ...menu, y: 38, height: 200 } }), 'target_occluded');
   assert.equal(await run({ siblings: null }), 'target_occluded', 'a menu bar item under another drop-down');
   assert.equal(await run({ popup: { ...menu, y: 38, height: 200 } }), 'target_occluded', 'a popup that does not hold the whole menu');
   assert.equal(await run({ siblings: [box(20, { expandState: 'expanded' }), row] }), 'target_occluded', 'a submenu may lie on top');

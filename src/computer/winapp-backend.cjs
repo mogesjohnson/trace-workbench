@@ -497,7 +497,7 @@ class WinappBackend {
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
   // A row of an open drop-down list or an item of an open menu lies in such a popup itself: it may be clicked when what is on top at
   // the point is that very row, or (Firefox) the list the row is in, or (WinUI) the row's own label: a Text with the very same name.
-  // Windows Forms names only the drop-down itself, a ToolBar: see inDropDown.
+  // Windows Forms names only the drop-down itself, a ToolBar (older programs: a Menu): see inDropDown.
   async assertNoOwnPopup(window, signal, points, row = null, list = null, siblings = null) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
@@ -509,7 +509,7 @@ class WinappBackend {
       const top = (await this.served('at', window, signal, [String(covered.x), String(covered.y)]))?.points?.[0];
       if (top?.x === covered.x && top.y === covered.y && ([row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))
         || (top.type === 'Text' && top.name === row.name.slice(0, 120))
-        || (top.type === 'ToolBar' && await this.inDropDown(window, signal, covered.coveredBy.windowId, row, siblings)))) return covered.coveredBy.windowId;
+        || (['ToolBar', 'Menu'].includes(top.type) && await this.inDropDown(window, signal, covered.coveredBy.windowId, row, siblings)))) return covered.coveredBy.windowId;
     }
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });

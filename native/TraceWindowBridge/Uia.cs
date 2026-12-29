@@ -118,6 +118,7 @@ internal static partial class Program
         var top = Automation.ElementFromHandleBuildCache(hwnd, NodeCache(ScopeSubtree)) ?? throw NotServed("The window has no UIA root.");
         var all = new List<UiaNode>();
         var counts = new Dictionary<string, int>();
+        var unnumbered = new HashSet<UiaNode>();
         // The one request already holds the whole subtree, so nodes past the depth are counted from it.
         void Count(IUIAutomationElementArray children)
         {
@@ -128,10 +129,14 @@ internal static partial class Program
                 if (child.GetCachedChildren() is { Length: > 0 } below) Count(below);
             }
         }
-        UiaNode Visit(IUIAutomationElement element, int level)
+        UiaNode Visit(IUIAutomationElement element, int level, int[] place)
         {
             if (all.Count >= MaxUiaNodes) throw NotServed("The UIA tree exceeds its node bound.");
             var node = ReadNode(element); all.Add(node);
+            // Menu items of older Windows Forms programs have no RuntimeId. Their place below the nearest element
+            // that has one names them; Recheck refuses such an id, so every use reads the whole tree again.
+            if (element.GetCachedPropertyValue(UiaRuntimeId) is int[] own && own.Length > 0) place = own;
+            else { node.Selector = node.Slug = SelectorOf(node.Type, node.AutomationId, node.Name, place); unnumbered.Add(node); }
             if (level > 0 && node.AutomationId is { } named) counts[named] = counts.GetValueOrDefault(named) + 1;
             var children = element.GetCachedChildren();
             var count = children?.Length ?? 0;
@@ -139,12 +144,23 @@ internal static partial class Program
             // Below the levels the caller asked for, a very large window is cut short instead of refused.
             if (level >= depth || (level >= needed && all.Count + count > MaxUiaNodes)) { node.HasMoreChildren = true; Count(children!); return node; }
             node.Children = new List<UiaNode>(count);
-            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1));
+            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1, [.. place, i]));
             return node;
         }
-        var root = Visit(top, 0);
+        var root = Visit(top, 0, []);
+        // Those programs also report the items of an open menu as off screen, because they lie outside the menu bar, and
+        // never say that the menu is open. It is when a drop-down is on screen that holds every one of its items.
+        var dropDowns = root.Children?.Where(node => node.Type == "Menu" && !node.IsOffscreen && node.Width > 0 && node.Height > 0).ToList() ?? [];
+        if (dropDowns.Count > 0) foreach (var menu in unnumbered)
+        {
+            if (menu.Type != "MenuItem" || menu.Children?.Where(node => node.Type == "MenuItem").ToList() is not { Count: > 0 } items) continue;
+            if (!items.All(unnumbered.Contains) || !dropDowns.Any(drop => items.All(item => item.Width > 0 && item.Height > 0 && item.X >= drop.X && item.Y >= drop.Y
+                && item.X + item.Width <= drop.X + drop.Width && item.Y + item.Height <= drop.Y + drop.Height))) continue;
+            menu.ExpandState ??= "expanded";
+            foreach (var item in items) item.IsOffscreen = false;
+        }
         kept = (hwnd, all);
-        foreach (var node in all) if (node.AutomationId is { } own && counts.GetValueOrDefault(own) == 1) node.Selector = own;
+        foreach (var node in all) if (node.AutomationId is { } single && counts.GetValueOrDefault(single) == 1) node.Selector = single;
         return (root, all);
     }
 
