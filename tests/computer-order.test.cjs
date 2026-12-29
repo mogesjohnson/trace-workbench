@@ -211,6 +211,22 @@ test('read gives what a field holds, and a wait is not met by words that only st
   assert.equal((await run(fake({ screens: [[item('s', 'Search', 'Edit', { value: 'dogs' })]] }), [{ wait: 'dogs', waitMs: 100 }])).outcome, 'stopped');
 });
 
+test('read * says which menu is open and lists only its items', async () => {
+  const entry = (name, x, y, width, height, more = {}) => ({ ...item(name, name, 'MenuItem'), bounds: { x, y, width, height }, ...more });
+  const bar = state => [entry('System', 86, 86, 33, 33, { expandState: 'collapsed' }), entry('File', 86, 120, 48, 29, { expandState: state }), entry('Edit', 134, 120, 52, 29, { expandState: 'collapsed' })];
+  const drop = [entry('Save as', 89, 187, 242, 35, { expandState: 'collapsed' }), entry('Open...', 89, 152, 242, 35), entry('Print...', 89, 222, 242, 35, { enabled: false })];
+  const menu = async (elements, more) => (await run(fake({ screens: [elements], ...more }), [{ read: '*' }])).steps[0].menu;
+  assert.deepEqual(await menu([...drop, ...bar('expanded')]), { name: 'File', items: [{ name: 'Open...' }, { name: 'Save as', submenu: true }, { name: 'Print...', enabled: false }] });
+  // At the lower edge of the screen it opens upward; the title bar's "System" alone is no menu.
+  const up = drop.map(one => ({ ...one, bounds: { ...one.bounds, y: one.bounds.y - 140 } }));
+  assert.deepEqual((await menu([...up, ...bar('expanded')])).items.map(one => one.name), ['Open...', 'Save as', 'Print...']);
+  assert.equal(await menu(bar('expanded')), undefined);
+  // Closed, a submenu open as well, a right-click menu: nothing is claimed.
+  assert.equal(await menu([...drop, ...bar('collapsed')]), undefined);
+  assert.equal(await menu([{ ...drop[0], expandState: 'expanded' }, ...drop.slice(1), ...bar('expanded')]), undefined);
+  assert.equal(await menu(drop.map(one => ({ ...one, expandState: undefined }))), undefined);
+});
+
 test('read * covers an open dialog inside the window and leaves out the controls behind it', async () => {
   const node = (id, parentNodeId, name, controlType, more = {}) => ({ ...item(id, name, controlType), treeNodeId: id, parentNodeId, ...more });
   const popup = (id, name) => node(id, 'w', name, 'Window', { className: 'Popup' });

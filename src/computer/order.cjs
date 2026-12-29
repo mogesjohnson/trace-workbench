@@ -78,6 +78,24 @@ function openDialog(elements, { offscreenOmitted = 0, offscreenUnder = {}, hiera
   const elsewhere = Object.entries(offscreenUnder).filter(([id]) => byNode.has(id) && byNode.get(id) !== root && !within(byNode.get(id), root)).reduce((sum, [, count]) => sum + count, 0);
   return { name, elements: own, accessibility: { truncated: bareIn.length > 0 || [root, ...own].some(item => item.hasMoreChildren === true), offscreenOmitted: offscreenOmitted - elsewhere } };
 }
+// An open menu hides what is behind it, and its items come mixed with the menu bar and the title bar's own "System".
+// Its entry is the one "expanded" menu item; what it dropped is the longest column (same left edge, same width) under
+// it, or above it at the screen's lower edge. A submenu (two expanded) or a right-click menu (none): nothing is claimed.
+function openMenu(elements) {
+  const items = once((elements ?? []).filter(item => item.controlType === 'MenuItem' && item.bounds && visible(item)));
+  const open = items.filter(item => item.expandState === 'expanded');
+  if (open.length !== 1 || !open[0].name?.trim()) return undefined;
+  const { y, height } = open[0].bounds, below = new Map(), above = new Map();
+  for (const item of items) {
+    const at = item.bounds, side = at.y >= y + height - 2 ? below : at.y + at.height <= y + 2 ? above : undefined, column = `${at.x} ${at.width}`;
+    if (side && item.name?.trim()) side.set(column, [...(side.get(column) ?? []), item]);
+  }
+  const longest = side => [...side.values()].sort((a, b) => b.length - a.length)[0] ?? [];
+  const under = longest(below), over = longest(above), column = under.length ? under : over.length > 1 ? over : [];
+  if (!column.length) return undefined;
+  return { name: open[0].name.slice(0, 200), items: [...column].sort((a, b) => a.bounds.y - b.bounds.y).slice(0, ORDER_LIMITS.names)
+    .map(item => ({ name: item.name.slice(0, 200), ...(item.enabled === false ? { enabled: false } : {}), ...(item.toggleState === 'on' ? { toggleState: 'on' } : {}), ...(item.expandState === 'collapsed' ? { submenu: true } : {}) })) };
+}
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
 function closeButton(elements) {
   const bars = new Set((elements ?? []).filter(item => item.controlType === 'TitleBar' && item.treeNodeId !== undefined).map(item => item.treeNodeId));
@@ -219,8 +237,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       await settle();
       const { elements, accessibility } = await observe(true);
-      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements;
-      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, dialog?.accessibility ?? accessibility) ? { complete: true } : {}) }) };
+      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements);
+      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, dialog?.accessibility ?? accessibility) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
