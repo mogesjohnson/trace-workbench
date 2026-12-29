@@ -150,7 +150,14 @@ function closeButton(elements) {
   const row = root ? once((elements ?? []).filter(item => visible(item) && item.controlType === 'Button' && item.parentNodeId === root.treeNodeId && item.bounds)) : [];
   const own = row.filter(item => item.enabled !== false && item.name === 'Close' && ['Minimize', /^(Maximize|Restore)$/].every(name => row.some(other => (name.test ? name.test(other.name) : other.name === name)
     && other.bounds.y === item.bounds.y && other.bounds.height === item.bounds.height && other.bounds.x < item.bounds.x)));
-  return own.length === 1 ? own[0] : undefined;
+  if (own.length) return own.length === 1 ? own[0] : undefined;
+  // Store apps (Settings, Calculator) list no title bar either and name the X after the window: "Close Settings".
+  // Taken only with that exact title and with the window's Minimize and Maximize beside it, in one row under one parent.
+  const store = root?.name ? once((elements ?? []).filter(item => visible(item) && item.enabled !== false && item.controlType === 'Button' && item.bounds && item.parentNodeId != null
+    && item.automationId === 'Close' && item.name === `Close ${root.name}`
+    && ['Minimize', 'Maximize'].every(id => elements.some(other => other.controlType === 'Button' && other.automationId === id && other.parentNodeId === item.parentNodeId && other.bounds
+      && other.bounds.y === item.bounds.y && other.bounds.height === item.bounds.height && other.bounds.x < item.bounds.x)))) : [];
+  return store.length === 1 ? store[0] : undefined;
 }
 // Pages mark their headings, so a page can be told apart and quoted without a further look.
 function headings(elements) {

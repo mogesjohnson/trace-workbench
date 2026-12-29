@@ -141,6 +141,15 @@ test('alt+f4 finds the X of a window without a title bar, never a Close elsewher
   assert.deepEqual(await pressed([root, inside, min, max, x]), [['click', 'x']]);
   for (const elements of [[root, min, max, inside], [root, x], [root, min, max, { ...x, ...at(240, 90) }]]) assert.deepEqual(await pressed(elements), [['press_key', 'alt+f4']]);
 });
+test('alt+f4 finds the X of a Store app, named after the window, and no other', async () => {
+  const at = (x, y = 0) => ({ bounds: { x, y, width: 69, height: 48 } }), root = item('w', 'Settings', 'Window', { treeNodeId: 'n0', parentNodeId: undefined });
+  const button = (id, name, x, more = {}) => item(id, name, 'Button', { automationId: name.split(' ')[0].replace('Restore', 'Maximize'), parentNodeId: 'n1', ...at(x), ...more });
+  const min = button('a', 'Minimize Settings', 100), max = button('b', 'Restore Settings', 170), x = button('x', 'Close Settings', 240);
+  const pressed = async elements => { const c = fake({ screens: [elements] }); await run(c, [{ key: 'alt+f4' }]); return c.log.filter(([verb]) => verb === 'click' || verb === 'press_key'); };
+  assert.deepEqual(await pressed([root, min, max, x]), [['click', 'x']]);
+  for (const elements of [[root, x], [root, min, max, { ...x, name: 'Close Bluetooth' }], [root, min, max, { ...x, parentNodeId: 'n7' }], [root, min, max, { ...x, ...at(240, 90) }]])
+    assert.deepEqual(await pressed(elements), [['press_key', 'alt+f4']]);
+});
 test('alt+f4 presses the X of the window and never sends the key when there is one', async () => {
   const bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1' }), x = item('x', 'Close', 'Button', { parentNodeId: 'n1' });
   const c = fake({ screens: [[bar, x, item('y', 'Close')]], acts: [{ outcome: 'target_closed_after_dispatch' }] });
