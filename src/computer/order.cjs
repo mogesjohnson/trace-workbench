@@ -1,0 +1,177 @@
+'use strict';
+
+// One call for a whole order: named steps, each waited for, on top of the controller's public methods.
+// Every lease, identity and dispatch check of a single action therefore still runs for each step.
+// A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
+const { LIMITS, parseAction } = require('./action-contract.cjs');
+
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, retries: 2, names: 30, reads: 10 });
+const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
+const EXTRA = { click: ['kind', 'waitMs'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
+const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
+const FIELDS = new Set(['Edit', 'Document', 'ComboBox']);
+const KEEP_OUT = new Set(['windowsterminal', 'openconsole', 'conhost', 'cmd', 'powershell', 'pwsh', 'claude', 'wsl', 'mintty']);
+const BROWSERS = new Set(['firefox', 'chrome', 'msedge', 'brave', 'opera', 'vivaldi']);
+
+const fail = (code, message) => Object.assign(new Error(message), { code });
+const program = window => String(window?.processName ?? '').toLowerCase().replace(/\.exe$/, '');
+// "Save as...", "&Save", "Bold (Ctrl+B)" and "Copy\tCtrl+C" are the names a person would say without the extras.
+const plain = name => String(name ?? '').replace(/\t.*$/, '').replace(/\s*\((?:(?:ctrl|alt|shift|win)\+)+[^)]*\)\s*$/i, '')
+  .replace(/&(?=\S)/g, '').replace(/\s*(?:\.{3}|\u2026)\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const visible = item => item.offscreen !== true && !(item.bounds && (item.bounds.width <= 0 || item.bounds.height <= 0));
+
+function matching(elements, name, { kind, types = USABLE } = {}) {
+  const able = (elements ?? []).filter(item => visible(item) && item.enabled !== false && types.has(item.controlType) && (!kind || item.controlType === kind));
+  const exact = able.filter(item => item.name === name);
+  return exact.length ? exact : able.filter(item => item.name && plain(item.name) === plain(name));
+}
+// Looking harms nothing, so wait and read also accept a name that only contains the words.
+function containing(elements, words) {
+  const wanted = plain(words), shown = (elements ?? []).filter(item => visible(item) && (item.name || item.value));
+  const same = shown.filter(item => plain(item.name) === wanted);
+  return same.length ? same : shown.filter(item => plain(item.name).includes(wanted) || String(item.value ?? '').toLowerCase().includes(wanted));
+}
+function webAddress(text) {
+  let url;
+  try { url = new URL(text); } catch { throw fail('invalid_order', 'go needs a complete http or https address.'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[\u0000-\u0020]/.test(text)) throw fail('invalid_order', 'go needs a complete http or https address without a login.');
+  return url.href;
+}
+// The whole order is checked before the first step, so a slip in step 5 leaves nothing half done.
+function parseOrder({ app, windowId, windowTitle, steps } = {}) {
+  if ([app, windowId, windowTitle].filter(item => item !== undefined).length !== 1) throw fail('invalid_order', 'Give exactly one of app, windowId or windowTitle.');
+  if (!Array.isArray(steps) || !steps.length || steps.length > ORDER_LIMITS.steps) throw fail('invalid_order', `steps holds 1 to ${ORDER_LIMITS.steps} steps.`);
+  return steps.map((step, index) => {
+    const at = `Step ${index + 1}`, verbs = step && typeof step === 'object' ? VERBS.filter(verb => Object.hasOwn(step, verb)) : [];
+    if (verbs.length !== 1) throw fail('invalid_order', `${at} needs exactly one of ${VERBS.join(', ')}.`);
+    const [verb] = verbs, value = step[verb];
+    if (Object.keys(step).some(key => key !== verb && !EXTRA[verb].includes(key))) throw fail('invalid_order', `${at} has an unknown field.`);
+    if (typeof value !== 'string' || !value || value.length > LIMITS.text || value.includes('\0')) throw fail('invalid_order', `${at} needs text.`);
+    if (step.waitMs !== undefined && (!Number.isInteger(step.waitMs) || step.waitMs < 0 || step.waitMs > ORDER_LIMITS.maxWaitMs)) throw fail('invalid_order', `${at}: waitMs is 0 to ${ORDER_LIMITS.maxWaitMs}.`);
+    if (step.kind !== undefined && !USABLE.has(step.kind)) throw fail('invalid_order', `${at}: unknown kind.`);
+    if (step.into !== undefined && (typeof step.into !== 'string' || !step.into)) throw fail('invalid_order', `${at}: into is a name.`);
+    if (verb === 'key') parseAction({ type: 'press_key', key: value });
+    return { verb, value: verb === 'go' ? webAddress(value) : value, into: step.into, kind: step.kind, waitMs: step.waitMs ?? ORDER_LIMITS.waitMs };
+  });
+}
+
+async function runOrder(controller, order, { signal, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  const steps = parseOrder(order), started = now(), done = [], options = { signal };
+  let session, look, window;
+  const stop = (reason, more = {}) => Object.assign(fail(reason, reason), { stop: { reason, ...more } });
+  const names = (elements, types = USABLE) => [...new Set((elements ?? []).filter(item => visible(item) && types.has(item.controlType) && item.name).map(item => item.name.slice(0, 80)))].slice(0, ORDER_LIMITS.names);
+  async function observe(all = false) {
+    signal?.throwIfAborted();
+    if (now() - started > ORDER_LIMITS.totalMs) throw stop('order_time_over');
+    const request = { sessionId: session.sessionId, screenshot: 'none', interactiveOnly: !all };
+    look = await controller.observe(request, options);
+    // A dialog blocks its owner, so the rest of the order can only mean the dialog.
+    if (look.ownedModal) look = await controller.observe({ ...request, followModal: true }, options);
+    window = look.window ?? window;
+    return look;
+  }
+  async function until(find, waitMs, all) {
+    const end = now() + waitMs;
+    for (;;) {
+      const hits = find((await observe(all)).elements);
+      if (hits.length === 1 || (all && hits.length) || now() >= end) return hits;
+      await sleep(ORDER_LIMITS.pollMs);
+    }
+  }
+  // Keys go to whatever has the focus, so they wait until the window has stopped changing.
+  async function settle() {
+    const end = now() + 1500;
+    for (let before; ;) {
+      const { elements, focused, accessibility, window: seen } = await observe();
+      const state = JSON.stringify([seen?.id, seen?.title, elements?.length, focused?.elementId]);
+      if ((state === before && !accessibility?.pageLoading) || now() >= end) return;
+      before = state; await sleep(ORDER_LIMITS.pollMs);
+    }
+  }
+  async function act(action) {
+    let result;
+    try { result = await controller.act({ sessionId: session.sessionId, observationId: look.observationId, action, returnObservation: 'none' }, options); }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      throw stop('step_failed', { outcome: error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: { code: error.code, message: error.message } });
+    }
+    if (result.outcome === 'completed' || (result.outcome === 'target_closed_after_dispatch' && result.returnedToOwner)) return;
+    if (result.outcome === 'target_closed_after_dispatch') { session.gone = true; return; }
+    throw stop('step_failed', { outcome: result.outcome, error: result.error });
+  }
+  async function pick(name, waitMs, settings) {
+    const hits = await until(elements => matching(elements, name, settings), waitMs);
+    if (hits.length === 1) return hits[0];
+    throw stop(hits.length ? 'name_not_single' : 'name_not_found', { name, outcome: 'not_dispatched',
+      ...(hits.length ? { matches: hits.slice(0, 10).map(({ name: label, controlType, bounds }) => ({ name: label, controlType, bounds })) } : {}), names: names(look.elements) });
+  }
+  // A refusal proves that nothing was sent (a menu still moving, say), so the name is looked up afresh.
+  async function onName(name, waitMs, settings, action) {
+    for (let turn = 0; ; turn += 1) {
+      const target = await pick(name, waitMs, settings);
+      try { return await act(action(target)); }
+      catch (error) {
+        if (error.stop?.outcome !== 'not_dispatched' || turn >= ORDER_LIMITS.retries) throw error;
+        await sleep(ORDER_LIMITS.pollMs);
+      }
+    }
+  }
+  async function run({ verb, value, into, kind, waitMs }) {
+    if (verb === 'click') return onName(value, waitMs, { kind }, target => ({ type: 'click', elementId: target.id }));
+    if (verb === 'key') { await settle(); return act({ type: 'press_key', key: value }); }
+    if (verb === 'type') {
+      if (into === undefined) { await settle(); return act({ type: 'type_text', text: value }); }
+      await onName(into, waitMs, { types: FIELDS }, target => ({ type: 'accessibility_action', elementId: target.id, action: 'focus' }));
+      const target = await pick(into, waitMs, { types: FIELDS });
+      return act({ type: 'type_text', text: value, expectedFocusElementId: target.id });
+    }
+    if (verb === 'go') {
+      if (!BROWSERS.has(program(window))) throw stop('not_a_browser', { outcome: 'not_dispatched' });
+      // A tab of its own: the page the person has open stays.
+      for (const action of [{ type: 'press_key', key: 'ctrl+t' }, { type: 'type_text', text: value }, { type: 'press_key', key: 'enter' }]) { await settle(); await act(action); }
+      return settle();
+    }
+    const hits = await until(elements => containing(elements, value), waitMs, true);
+    if (!hits.length) throw stop('name_not_found', { name: value, outcome: 'not_dispatched', names: names(look.elements) });
+    if (verb === 'read') return { found: hits.slice(0, ORDER_LIMITS.reads).map(item => ({ name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(item.value === undefined ? {} : { value: String(item.value).slice(0, 2000) }) })) };
+  }
+  async function start() {
+    let found;
+    if (order.app !== undefined) {
+      const launched = await controller.launch({ app: order.app }, options);
+      if (launched.outcome !== 'launched') throw stop('not_opened', { outcome: launched.outcome, code: launched.code, nextStep: launched.nextStep });
+      found = launched.windows ?? [];
+    } else {
+      const listed = (await controller.listWindows({ ...options, ...(order.windowTitle === undefined ? {} : { title: order.windowTitle }) })).windows;
+      found = order.windowId === undefined ? listed : listed.filter(item => item.id === order.windowId);
+    }
+    if (found.length !== 1) throw stop(found.length ? 'window_not_single' : 'window_not_found', { outcome: 'not_dispatched', windows: found.slice(0, 10) });
+    [window] = found;
+    if (KEEP_OUT.has(program(window))) throw stop('protected_window', { outcome: 'not_dispatched' });
+    session = await controller.openSession({ windowId: window.id }, options);
+    window = session.window ?? window;
+  }
+
+  let stopped, at = 0;
+  try {
+    await start();
+    for (const step of steps) {
+      at += 1;
+      const began = now();
+      if (session.gone) throw stop('window_closed', { outcome: 'not_dispatched' });
+      const result = await run(step);
+      done.push({ step: at, [step.verb]: step.value.slice(0, 80), ms: now() - began, ...result });
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    stopped = { step: at, ...(error.stop ?? { reason: 'step_failed', outcome: 'unknown', error: { code: error.code, message: error.message } }) };
+  } finally {
+    // The names on screen at the end let the next call be written without another look.
+    if (!stopped && session && !session.gone) { try { await observe(); } catch { look = null; } }
+    if (session) await controller.closeSession({ sessionId: session.sessionId });
+  }
+  return { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
+    ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements) } : {}) };
+}
+
+module.exports = { ORDER_LIMITS, USABLE, runOrder, parseOrder, matching, containing, plain };
