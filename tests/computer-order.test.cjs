@@ -219,6 +219,17 @@ test('read * of a dialog gives its title and its controls with their state', asy
   assert.deepEqual((await run(fake({ screens: [[...many, item('k', 'Loop', 'CheckBox', { toggleState: 'on' })]] }), [{ read: '*' }])).steps[0].controls, [{ name: 'Loop', controlType: 'CheckBox', toggleState: 'on' }]);
 });
 
+test('read * keeps on/off switches in a window full of buttons', async () => {
+  const many = Array.from({ length: 30 }, (_, at) => item('b' + at, 'Key ' + at)), on = item('s', 'OneDrive', 'Button', { toggleState: 'on' });
+  const [step] = (await run(fake({ screens: [[...many, on]] }), [{ read: '*' }])).steps;
+  assert.deepEqual(step.controls, [{ name: 'OneDrive', controlType: 'Button', toggleState: 'on' }]);
+  assert.equal(step.outOfView, undefined);
+  const c = fake({ screens: [[...many, on]] }), plain = c.observe;
+  c.observe = async (request, ...rest) => { const seen = await plain.call(c, request, ...rest);
+    return request.includeOffscreen ? { ...seen, elements: [...seen.elements, item('z', 'Steam', 'Button', { toggleState: 'off', offscreen: true })] } : { ...seen, accessibility: { ...seen.accessibility, truncated: false, offscreenOmitted: 1 } }; };
+  assert.deepEqual((await run(c, [{ read: '*' }])).steps[0].outOfView, [{ name: 'Steam', toggleState: 'off' }]);
+});
+
 test('a wait for words a finished page does not have ends early and brings the text of the page', async () => {
   const words = [item('h', 'Serendipity', 'Text', { heading: true }), item('t', 'Horace Walpole made the word.', 'Text')];
   const go = async (look, processName = 'firefox') => {

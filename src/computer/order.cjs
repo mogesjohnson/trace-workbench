@@ -5,7 +5,7 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, slowLookMs: 300, stillMs: 3000, openMs: 1500, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, slowLookMs: 300, stillMs: 3000, openMs: 1500, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, switches: 80, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs', 'button'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
@@ -64,13 +64,16 @@ function shownRows(elements) {
   const all = [...rows.values()], shown = all.some(row => row.columns) ? all.filter(row => row.columns) : [];
   return { cells, ...(shown.length ? { rows: { rows: shown.slice(0, ORDER_LIMITS.names), ...(shown.length > ORDER_LIMITS.names ? { moreRows: true } : {}) } } : {}) };
 }
+const isSwitch = item => item.toggleState !== undefined && ['Button', 'CheckBox'].includes(item.controlType);
 // What a dialog offers is mostly in its controls, not in its text. Pages have hundreds, so a browser gets text only.
 // The frame's own buttons say nothing; the buttons of a window full of them (Calculator) are in the answer's names.
 function shownControls(elements) {
   const parents = new Map((elements ?? []).filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item]));
   const shown = once((elements ?? []).filter(item => visible(item) && item.name && parents.get(item.parentNodeId)?.controlType !== 'TitleBar'));
-  const states = shown.filter(item => STATEFUL.has(item.controlType)), all = shown.filter(item => STATEFUL.has(item.controlType) || item.controlType === 'Button');
-  const listed = (all.length <= ORDER_LIMITS.controls ? all : states.slice(0, ORDER_LIMITS.controls)).map(item => described(item, elements));
+  const states = shown.filter(item => STATEFUL.has(item.controlType) && !isSwitch(item)), all = shown.filter(item => STATEFUL.has(item.controlType) || item.controlType === 'Button');
+  // The on/off switches of Settings are Buttons with a state: in a window full of buttons they stay in the answer.
+  const kept = new Set([...states.slice(0, ORDER_LIMITS.controls), ...shown.filter(isSwitch).slice(0, ORDER_LIMITS.switches)]);
+  const listed = (all.length <= ORDER_LIMITS.controls ? all : shown.filter(item => kept.has(item))).map(item => described(item, elements));
   return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.length > 200 ? `${item.value.slice(0, 200)}…` : item.value }) } : {};
 }
 // True only when everything Windows reports in the window has a name and is in the answer, so a further look would show no more.
@@ -294,6 +297,14 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (!all) look.scopeInteractive = true;
     return look;
   }
+  // A long page of switches (Settings, startup apps) goes on below the edge: their state is read there without scrolling.
+  // Then a usual look again, so the next step does not act on this one.
+  async function switchesBelow() {
+    let all;
+    try { all = await controller.observe({ sessionId: session.sessionId, screenshot: 'none', interactiveOnly: true, includeOffscreen: true }, options); } catch { signal?.throwIfAborted(); }
+    await observe(true);
+    return once((all?.elements ?? []).filter(item => item.offscreen === true && item.name?.trim() && isSwitch(item))).slice(0, ORDER_LIMITS.switches).map(item => ({ name: item.name.slice(0, 200), toggleState: item.toggleState }));
+  }
   // Words that are not on a finished page will not come by waiting: when a web page has loaded and
   // its text has stood still for a while, the wait ends early (a wrong guess cost 15 s). Figures
   // are left out, so a running clock or counter does not count as a change.
@@ -373,8 +384,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       const { elements, accessibility } = await settle(true); calm = true;
       const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows), open = page ? undefined : openList(elements, look.relatedWindows, accessibility);
-      const table = page ? undefined : shownRows(seen);
-      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...table?.rows, ...shownControls(table?.rows ? seen.filter(item => !table.cells.has(item)) : seen), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
+      const table = page ? undefined : shownRows(seen), below = page || dialog || menu || open || !accessibility?.offscreenOmitted || !seen.some(item => visible(item) && isSwitch(item)) ? [] : await switchesBelow();
+      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...table?.rows, ...shownControls(table?.rows ? seen.filter(item => !table.cells.has(item)) : seen), ...(below.length ? { outOfView: below } : {}), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
