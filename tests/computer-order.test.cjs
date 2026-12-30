@@ -378,3 +378,15 @@ test('a control is found without the colon its name ends with; the name without 
   const two = await run(fake({ screens: [[item('a', 'Size :', 'ComboBox'), item('b', 'Size:', 'ComboBox')]] }), [{ click: 'size', waitMs: 1 }]);
   assert.equal(two.stopped.reason, 'name_not_single');
 });
+
+test('an order and read * give the rows of a list with their columns', async () => {
+  const cell = (id, name, value, parentNodeId) => item(id, name, 'Edit', { value, parentNodeId });
+  const files = [item('a', 'film.mp4', 'ListItem', { treeNodeId: 'n1' }), cell('a1', 'Name', 'film.mp4', 'n1'), cell('a2', 'Size', '\u200e41.0 MB', 'n1'),
+    item('b', 'setup.exe', 'ListItem', { treeNodeId: 'n2' }), cell('b1', 'Size', '33.0 MB', 'n2'), item('p', 'Pictures', 'ListItem', { treeNodeId: 'n3' }), item('s', 'Search', 'Edit', { value: 'x' })];
+  const wanted = [{ name: 'film.mp4', columns: { Size: '41.0 MB' } }, { name: 'setup.exe', columns: { Size: '33.0 MB' } }];
+  const read = await run(fake({ screens: [files] }), [{ read: '*' }]);
+  assert.deepEqual(read.steps[0].rows, wanted);
+  assert.deepEqual(read.steps[0].controls, [{ name: 'Search', controlType: 'Edit', value: 'x' }]);
+  assert.deepEqual((await run(fake({ screens: [files] }), [{ wait: 'film.mp4' }])).rows, wanted);
+  assert.equal((await run(fake({ screens: [[item('p', 'Pictures', 'ListItem', { treeNodeId: 'n3' })]] }), [{ read: '*' }])).steps[0].rows, undefined);
+});

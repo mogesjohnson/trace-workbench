@@ -52,6 +52,18 @@ function described(item, elements) {
   return { name: String(item.name ?? '').slice(0, 500), controlType: item.controlType, ...(value === undefined ? {} : { value: String(value).slice(0, 2000) }),
     ...(item.toggleState === undefined ? {} : { toggleState: item.toggleState }), ...(item.selected ? { selected: true } : {}), ...(item.enabled === false ? { enabled: false } : {}) };
 }
+// A list with columns (File Explorer) holds each value as an Edit named after its column, under its row. Loose, nobody
+// can tell which size belongs to which file, and without them the caller has to look again. A value that Windows does not report is left out.
+function shownRows(elements) {
+  const list = elements ?? [], rows = new Map(once(list.filter(item => visible(item) && item.name && item.treeNodeId !== undefined && ['ListItem', 'DataItem'].includes(item.controlType))).map(item => [item.treeNodeId, { name: item.name.slice(0, 200) }]));
+  const cells = new Set(list.filter(item => item.controlType === 'Edit' && item.name && item.value !== undefined && rows.has(item.parentNodeId)));
+  for (const cell of cells) {
+    const row = rows.get(cell.parentNodeId), value = String(cell.value).replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim();
+    if (visible(cell) && value && value !== row.name) (row.columns ??= {})[cell.name.slice(0, 80)] = value.slice(0, 200);
+  }
+  const all = [...rows.values()], shown = all.some(row => row.columns) ? all.filter(row => row.columns) : [];
+  return { cells, ...(shown.length ? { rows: { rows: shown.slice(0, ORDER_LIMITS.names), ...(shown.length > ORDER_LIMITS.names ? { moreRows: true } : {}) } } : {}) };
+}
 // What a dialog offers is mostly in its controls, not in its text. Pages have hundreds, so a browser gets text only.
 // The frame's own buttons say nothing; the buttons of a window full of them (Calculator) are in the answer's names.
 function shownControls(elements) {
@@ -361,7 +373,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       const { elements, accessibility } = await settle(true); calm = true;
       const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows), open = page ? undefined : openList(elements, look.relatedWindows, accessibility);
-      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
+      const table = page ? undefined : shownRows(seen);
+      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...table?.rows, ...shownControls(table?.rows ? seen.filter(item => !table.cells.has(item)) : seen), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
@@ -410,7 +423,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (closeError && signal?.aborted) throw closeError;
   }
   const report = { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
-    ...(opened.length ? { opened } : {}), ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
+    ...(opened.length ? { opened } : {}), ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(BROWSERS.has(program(window)) ? {} : shownRows(look.elements).rows), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
   // A failed close stays an error, for no further input is safe; the steps already done go with it.
   if (closeError) throw Object.assign(closeError, { order: report });
   return report;
