@@ -402,7 +402,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     await enter(window);
   }
 
-  let stopped, closeError;
+  let stopped, closeError, table;
   try {
     await start();
     for (const step of steps) {
@@ -419,11 +419,17 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   } finally {
     // The names on screen at the end let the next call be written without another look.
     if (!stopped && session && !session.gone && !calm) { try { await settle(); } catch { look = null; } }
+    // The quick look leaves out the cells of a list, so a window with a list is read once more in full, for its rows only.
+    if (!stopped && look && session && !session.gone && !BROWSERS.has(program(window))) {
+      const last = look;
+      try { if (look.scopeInteractive && look.elements?.some(item => visible(item) && ['ListItem', 'DataItem'].includes(item.controlType))) await observe(true); table = shownRows(look.elements).rows; } catch { table = undefined; }
+      look = last;
+    }
     if (session) { try { await controller.closeSession({ sessionId: session.sessionId }); } catch (error) { closeError = error; } }
     if (closeError && signal?.aborted) throw closeError;
   }
   const report = { outcome: stopped ? 'stopped' : 'completed', ms: now() - started, steps: done, ...(stopped ? { stopped, nextStep: 'The steps listed are done; send only the rest. Never repeat a step whose outcome is unknown before looking.' } : {}),
-    ...(opened.length ? { opened } : {}), ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...(BROWSERS.has(program(window)) ? {} : shownRows(look.elements).rows), ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
+    ...(opened.length ? { opened } : {}), ...(window ? { window: { id: window.id, title: window.title, ...(session?.gone ? { closed: true } : {}) } } : {}), ...(!stopped && look && !session?.gone ? { names: names(look.elements), ...table, ...(headings(look.elements).length ? { headings: headings(look.elements) } : {}) } : {}) };
   // A failed close stays an error, for no further input is safe; the steps already done go with it.
   if (closeError) throw Object.assign(closeError, { order: report });
   return report;
