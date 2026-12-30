@@ -192,7 +192,10 @@ test('escape goes to a window without focus only while a menu of it that the cal
     return { result, keys: f.calls.filter(call => call.provider === 'bridge' && call.verb === 'keys').length, engine: f.seen('winapp').includes('send-keys') };
   };
   for (const key of ['escape', 'Esc']) { const ok = await run({ key }); assert.equal(ok.result.performed, true, String(ok.result.message)); assert.deepEqual([ok.keys, ok.engine], [1, false]); }
-  const cases = { 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
+  // The unfolded list of a Store app: a window of the app's process, owned by the frame of another one.
+  const list = { ...menu, kind: 'window', className: 'Xaml_WindowedPopupClass', pid: 9 }, folded = await run({ seen: [list] });
+  assert.deepEqual([folded.result.performed, folded.keys, folded.engine], [true, 1, false]);
+  const cases = { 'a list not owned': { seen: [{ ...list, relation: 'same-thread-popup' }] }, 'a tip of that class': { seen: [{ ...list, kind: 'tooltip' }] }, 'a list that is gone': { seen: [list], now: [] }, 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
     'not owned': { seen: [{ ...menu, relation: 'same-thread-popup' }] }, 'a tooltip': { seen: [{ ...menu, kind: 'tooltip' }] }, 'other key': { key: 'enter' }, 'chord': { key: 'ctrl+a' }, 'unreadable': { readFails: true } };
   for (const [name, options] of Object.entries(cases)) {
     const { result, keys, engine } = await run(options);

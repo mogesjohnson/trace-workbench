@@ -297,13 +297,14 @@ internal static partial class Program
         var (button, modifiers) = Gesture(drag && args.Length >= 8 ? args[7] : "left");
         var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
-        // "in:<HWND>": the popup of an open drop-down list or menu, in the same process, that the clicked item lies in.
+        // "in:<HWND>": the popup of an open drop-down list or menu that the clicked item lies in. It is in the same process, or its owner
+        // chain leads to the target: a Store app's frame belongs to ApplicationFrameHost, its lists to the app itself.
         nint popup = 0;
         if (!drag && args.Length == 8)
         {
             if (!long.TryParse(args[7][3..], out var inside) || inside <= 0) throw new BridgeException("invalid_arguments", "The popup must be a window handle.");
             popup = new nint(inside);
-            if (GetWindowThreadProcessId(popup, out var owner) == 0 || owner != pid) throw new BridgeException("target_occluded", "The open list is gone or not a window of the target. Observe again.");
+            if (GetWindowThreadProcessId(popup, out var owner) == 0 || (owner != pid && !OwnedBy(popup, hwnd))) throw new BridgeException("target_occluded", "The open list is gone or not a window of the target. Observe again.");
         }
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()

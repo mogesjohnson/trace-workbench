@@ -478,11 +478,13 @@ class WinappBackend {
     try { return normalizeRelated(await this.bridge('related', window, signal, imagePrefix === undefined ? [] : [imagePrefix]), imagePrefix); }
     catch (error) { if (signal?.aborted) throw error; return { available: false, code: error?.code || 'related_unavailable' }; }
   }
-  // Whether this action is Escape for a menu of this window that the observation listed and that is
-  // still open: same popup window, same process, owned by the target. A failed read says no.
+  // Whether this action is Escape for a menu or an unfolded list of this window that the observation listed and that is
+  // still open: same popup window, owned by the target. A menu is in the same process; the list of a Store app
+  // (Xaml_WindowedPopupClass) is in the app's own, its frame in ApplicationFrameHost. A failed read says no.
   async closesSeenMenu(window, signal, observation, action) {
     if (action.type !== 'press_key' || !['escape', 'esc'].includes(normalizeKey(action.key).toLowerCase())) return false;
-    const menus = state => state?.available === true ? state.windows.filter(item => item.kind === 'menu' && item.relation === 'owned' && item.pid === window.pid) : [];
+    const menus = state => state?.available === true ? state.windows.filter(item => item.relation === 'owned' && ((item.kind === 'menu' && item.pid === window.pid)
+      || (item.className === 'Xaml_WindowedPopupClass' && item.kind !== 'tooltip'))) : [];
     const seen = new Set(menus(observation.relatedWindows).map(item => item.windowId));
     return seen.size > 0 && menus(await this.relatedWindows(window, signal)).some(item => seen.has(item.windowId));
   }
