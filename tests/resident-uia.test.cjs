@@ -418,6 +418,32 @@ test('an item of an open Windows Forms menu may be clicked inside its own drop-d
   assert.equal(await run({ windowId: '98' }), 'target_occluded'); assert.equal(await run({ pid: 8 }), 'target_occluded');
 });
 
+test('a control inside a popup of its own window (a floating toolbar) may be clicked when it is itself on top there', async () => {
+  const window = { id: '1234', pid: 7, processId: 7 }, bar = { x: 0, y: 0, width: 200, height: 40 };
+  const box = { id: 'bold', controlType: 'Button', name: 'Bold', bounds: { x: 10, y: 5, width: 30, height: 30 } };
+  const run = async ({ type = 'Button', name = 'Bold', target = box, twins = [], popup = bar, windowId = '99', pid = 7, related = true, points = [{ x: 25, y: 20 }] } = {}) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+    backend.bridge = async () => ({ method: 'public-win32-hit', points: points.map(item => ({ ...item, clear: false, coveredBy: { related: true, windowId: '99' } })) });
+    backend.served = async () => type && { points: [{ x: 25, y: 20, type, name }] };
+    backend.relatedWindows = async () => related ? { available: true, windows: [{ windowId, pid, bounds: popup }] } : { available: false };
+    return backend.assertNoOwnPopup(window, undefined, points, target, null, null, [box, ...twins]).then(id => id, error => error.code);
+  };
+  assert.equal(await run(), '99');
+  assert.equal(await run({ twins: [{ ...box }] }), '99', 'Paint lists the same control twice');
+  assert.equal(await run({ twins: [{ ...box, id: 'other', bounds: { x: 100, y: 5, width: 30, height: 30 } }] }), '99', 'a control of that name elsewhere');
+  assert.equal(await run({ name: 'Italic' }), 'target_occluded');
+  assert.equal(await run({ type: 'CheckBox' }), 'target_occluded');
+  assert.equal(await run({ type: 'Text' }), 'target_occluded', 'a label is not the control');
+  assert.equal(await run({ name: '', target: { ...box, name: '' } }), 'target_occluded', 'no name, no proof');
+  assert.equal(await run({ target: { ...box, bounds: { x: 10, y: 5, width: 30, height: 60 } } }), 'target_occluded', 'it sticks out: it lies behind');
+  assert.equal(await run({ twins: [{ ...box, id: 'other' }] }), 'target_occluded', 'two of that name at the point: either could be on top');
+  assert.equal(await run({ target: null }), 'target_occluded', 'a click by position');
+  assert.equal(await run({ type: null }), 'target_occluded', 'the bridge cannot tell');
+  assert.equal(await run({ related: false }), 'target_occluded', 'the popups cannot be read');
+  assert.equal(await run({ windowId: '98' }), 'target_occluded'); assert.equal(await run({ pid: 8 }), 'target_occluded');
+  assert.equal(await run({ points: [{ x: 25, y: 20 }, { x: 26, y: 20 }] }), 'target_occluded', 'a drag');
+});
+
 test('after a click on a link the look waits for that page, also when the browser shows no load', async () => {
   const rect = { x: 0, y: 0, width: 100, height: 100 }, window = { id: '1234', processId: 7, processCreationTime: '1' };
   const texts = name => Array.from({ length: 10 }, (_, i) => ({ selector: `${name}-${i}`, type: 'Text', ...rect }));

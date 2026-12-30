@@ -132,6 +132,9 @@ const HOVER_REST_MS = 1200, HOVER_POLL_MS = 50;
 const FOCUS_WAIT_MS = 300, FOCUS_POLL_MS = 15;
 const RELATED_RELATIONS = new Set(['owned', 'thread-menu', 'same-thread-popup']);
 const RELATED_KINDS = new Set(['menu', 'tooltip', 'window', 'other']);
+// Whether an item lies wholly inside a popup.
+const insideOf = (popup, { bounds: b }) => Boolean(popup && b) && b.x >= popup.x && b.y >= popup.y
+  && b.x + b.width <= popup.x + popup.width && b.y + b.height <= popup.y + popup.height;
 // The items of the expanded menu item this one is listed under. Windows Forms lists it a second time under the window.
 function menuSiblings(elements, id) {
   const parents = new Set(elements.filter(item => item.controlType === 'MenuItem' && item.expandState === 'expanded').map(item => item.treeNodeId));
@@ -508,7 +511,8 @@ class WinappBackend {
   // A row of an open drop-down list or an item of an open menu lies in such a popup itself: it may be clicked when what is on top at
   // the point is that very row, or (Firefox) the list the row is in, or (WinUI) the row's own label: a Text with the very same name.
   // Windows Forms names only the drop-down itself, a ToolBar (older programs: a Menu): see inDropDown.
-  async assertNoOwnPopup(window, signal, points, row = null, list = null, siblings = null) {
+  // Any other control may lie in such a popup too (the floating Text toolbar of Paint): see inOwnPopup.
+  async assertNoOwnPopup(window, signal, points, row = null, list = null, siblings = null, elements = []) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
       || result.points.some((item, index) => !object(item) || item.x !== points[index].x || item.y !== points[index].y || typeof item.clear !== 'boolean'
@@ -521,20 +525,33 @@ class WinappBackend {
         || (top.type === 'Text' && top.name === row.name.slice(0, 120))
         || (['ToolBar', 'Menu'].includes(top.type) && await this.inDropDown(window, signal, covered.coveredBy.windowId, row, siblings)))) return covered.coveredBy.windowId;
     }
+    else if (covered && row?.name && points.length === 1 && await this.inOwnPopup(window, signal, covered, row, elements)) return covered.coveredBy.windowId;
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });
+  }
+  // Whether the covering popup holds this control itself: what is on top at the point has its type and name, it lies wholly
+  // inside the popup, and no other control seen (`elements`) with that type and name lies at the point, which could be the one on top.
+  async inOwnPopup(window, signal, { x, y, coveredBy }, row, elements) {
+    const same = item => item.controlType === row.controlType && item.name === row.name;
+    const holds = b => b && x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height;
+    if (elements.some(item => item.id !== row.id && same(item) && holds(item.bounds))) return false;
+    const top = (await this.served('at', window, signal, [String(x), String(y)]))?.points?.[0];
+    if (top?.x !== x || top.y !== y || top.type !== row.controlType || top.name !== row.name.slice(0, 120)) return false;
+    return insideOf(await this.popupBounds(window, signal, coveredBy.windowId), row);
+  }
+  async popupBounds(window, signal, windowId) {
+    const related = await this.relatedWindows(window, signal);
+    return related.available === true ? related.windows.find(item => item.windowId === windowId && item.pid === window.pid)?.bounds : null;
   }
   // Whether the covering popup is the Windows Forms drop-down that holds this item: the item is listed under an expanded
   // menu item (`siblings`: all items there), and every one of them lies inside the popup. An open submenu among them
   // could be the popup on top instead, so that is a no.
   async inDropDown(window, signal, windowId, row, siblings) {
     if (row.controlType !== 'MenuItem' || !siblings?.length || siblings.some(item => item.expandState === 'expanded')) return false;
-    const related = await this.relatedWindows(window, signal);
-    const popup = related.available === true ? related.windows.find(item => item.windowId === windowId && item.pid === window.pid)?.bounds : null;
+    const popup = await this.popupBounds(window, signal, windowId);
     // Without a parent the width must fit too (153 of 155 px seen): a menu bar entry behind a popup is far narrower.
     if (popup && siblings.rightClick && row.bounds.width < popup.width * 0.9) return false;
-    return Boolean(popup) && [row, ...siblings].every(({ bounds: b }) => b && b.x >= popup.x && b.y >= popup.y
-      && b.x + b.width <= popup.x + popup.width && b.y + b.height <= popup.y + popup.height);
+    return [row, ...siblings].every(item => insideOf(popup, item));
   }
   // The identity of the control UI Automation finds on top at each screen point, null where there is none.
   // Null as a whole when the bridge cannot tell; the caller then judges from the tree.
@@ -1279,7 +1296,7 @@ class WinappBackend {
       // The fresh read may hold this one control only; the list around it is in the look it came from.
       const row = named(fresh.elements), seenRow = named(observation.elements);
       const popup = await this.assertNoOwnPopup(window, signal, hitPoints, row, seenRow && observation.elements.find(element => element.treeNodeId === seenRow.parentNodeId && element.controlType === 'List'),
-        row?.controlType === 'MenuItem' ? menuSiblings(observation.elements, row.id) : null);
+        row?.controlType === 'MenuItem' ? menuSiblings(observation.elements, row.id) : null, observation.elements);
       if (popup && pointerArgs) pointerArgs.push(`in:${popup}`);
     }
     // Typed text is checked against the focused control's text (D1: SendInput reported success while
