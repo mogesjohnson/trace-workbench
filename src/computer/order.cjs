@@ -5,7 +5,7 @@
 // A step never guesses: a name that is missing or not single ends the order before anything is sent for it.
 const { LIMITS, parseAction } = require('./action-contract.cjs');
 
-const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, stillMs: 3000, openMs: 1500, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
+const ORDER_LIMITS = Object.freeze({ steps: 20, waitMs: 5000, maxWaitMs: 15000, totalMs: 90000, pollMs: 60, slowLookMs: 300, stillMs: 3000, openMs: 1500, retries: 2, names: 30, reads: 10, headings: 10, controls: 20, pageText: 6000 });
 const VERBS = ['click', 'type', 'key', 'wait', 'go', 'read'];
 const EXTRA = { click: ['kind', 'waitMs', 'button'], type: ['into', 'waitMs'], key: [], wait: ['waitMs'], go: [], read: ['waitMs'] };
 const USABLE = new Set(['Button', 'SplitButton', 'MenuItem', 'ListItem', 'TabItem', 'TreeItem', 'DataItem', 'Hyperlink', 'CheckBox', 'RadioButton', 'ComboBox', 'Edit', 'Document', 'Slider', 'Spinner']);
@@ -234,7 +234,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   let steps;
   try { steps = parseOrder(order); } catch (error) { error.details = { ...error.details, outcome: 'not_dispatched' }; throw error; }
   const started = now(), done = [], options = { signal };
-  let session, look, window, before, acted = 0, at = 0;
+  let session, look, window, before, acted = 0, at = 0, after, calm = false, slow = false;
   const parents = [], opened = [];
   const stop = (reason, more = {}) => Object.assign(fail(reason, reason), { stop: { reason, ...more } });
   const names = (elements, types = USABLE) => [...new Set((elements ?? []).filter(item => visible(item) && types.has(item.controlType) && item.name).map(item => item.name.slice(0, 80)))].slice(0, ORDER_LIMITS.names);
@@ -263,7 +263,11 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     signal?.throwIfAborted();
     if (now() - started > ORDER_LIMITS.totalMs) throw stop('order_time_over');
     const request = { sessionId: session.sessionId, screenshot: 'none', interactiveOnly: !all };
-    look = await controller.observe(request, options);
+    // Every input ends with a fresh look of the same kind: it serves once as the next look, so a big list is not read twice.
+    const ready = all ? undefined : after; after = undefined;
+    const began = now(); look = ready ?? await controller.observe(request, options);
+    // Only where a look is slow: on a quick window a second one costs nothing and lets a menu finish opening.
+    if (!ready) slow = now() - began >= ORDER_LIMITS.slowLookMs;
     // A dialog blocks its owner, so the rest of the order can only mean the dialog.
     if (look.ownedModal) look = await controller.observe({ ...request, followModal: true }, options);
     else if (acted && before && look.targetState?.foreground === false) {
@@ -275,6 +279,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
       }
     }
     window = look.window ?? window;
+    if (!all) look.scopeInteractive = true;
     return look;
   }
   // Words that are not on a finished page will not come by waiting: when a web page has loaded and
@@ -294,23 +299,24 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     }
   }
   // Keys go to whatever has the focus, so they wait until the window has stopped changing.
-  async function settle() {
+  async function settle(all = false) {
     const end = now() + 1500;
     for (let before; ;) {
-      const { elements, focused, accessibility, window: seen } = await observe();
+      const { elements, focused, accessibility, window: seen } = await observe(all);
       const state = JSON.stringify([seen?.id, seen?.title, elements?.length, focused?.elementId]);
-      if ((state === before && !accessibility?.pageLoading) || now() >= end) return;
+      if ((state === before && !accessibility?.pageLoading) || now() >= end) return look;
       before = state; await sleep(ORDER_LIMITS.pollMs);
     }
   }
   async function act(action) {
-    let result; acted = at;
-    try { result = await controller.act({ sessionId: session.sessionId, observationId: look.observationId, action, returnObservation: 'none' }, options); }
+    let result; acted = at; after = undefined; calm = false;
+    try { result = await controller.act({ sessionId: session.sessionId, observationId: look.observationId, action, returnObservation: 'full' }, options); }
     catch (error) {
       if (signal?.aborted) throw error;
       throw stop('step_failed', { outcome: error.details?.outcome === 'not_dispatched' ? 'not_dispatched' : 'unknown', error: { code: error.code, message: error.message } });
     }
-    if (result.outcome === 'completed' || (result.outcome === 'target_closed_after_dispatch' && result.returnedToOwner)) return;
+    if (result.outcome === 'completed') { if (slow && look.scopeInteractive) after = result.observation; return; }
+    if (result.outcome === 'target_closed_after_dispatch' && result.returnedToOwner) return;
     if (result.outcome === 'target_closed_after_dispatch') { session.gone = true; return; }
     throw stop('step_failed', { outcome: result.outcome, error: result.error });
   }
@@ -353,8 +359,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
       return settle();
     }
     if (verb === 'read' && value === '*') {
-      await settle();
-      const { elements, accessibility } = await observe(true);
+      const { elements, accessibility } = await settle(true); calm = true;
       const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows), open = page ? undefined : openList(elements, look.relatedWindows, accessibility);
       return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
     }
@@ -400,7 +405,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     stopped = { step: at, ...(error.stop ?? { reason: 'step_failed', outcome: 'unknown', error: { code: error.code, message: error.message } }) };
   } finally {
     // The names on screen at the end let the next call be written without another look.
-    if (!stopped && session && !session.gone) { try { await settle(); } catch { look = null; } }
+    if (!stopped && session && !session.gone && !calm) { try { await settle(); } catch { look = null; } }
     if (session) { try { await controller.closeSession({ sessionId: session.sessionId }); } catch (error) { closeError = error; } }
     if (closeError && signal?.aborted) throw closeError;
   }
