@@ -410,14 +410,29 @@ internal static partial class Program
     private static BridgeException KeysNotServed(string reason) => new("input_not_served", reason);
 
     // The same events as the pinned engine: layout keys where the layout has them, else Unicode packets.
-    private static void AppendChar(List<Input> events, char value, nint layout)
+    // Caps Lock swaps the letters of layout keys. It is the person's key and stays as it is: the Shift that
+    // gives the wanted character under Caps Lock is used, and a Unicode packet where neither gives it.
+    private static void AppendChar(List<Input> events, char value, nint layout, bool capsLock = false)
     {
         var scan = VkKeyScanEx(value, layout);
         int vk = scan & 0xFF, shift = scan >> 8 & 0xFF;
+        if (capsLock && value >= ' ' && scan != -1 && vk != 0xFF && (shift & 6) == 0 && !Gives(value, vk, shift, layout))
+        {
+            if (Gives(value, vk, shift ^ 1, layout)) shift ^= 1; else scan = -1;
+        }
         if (scan == -1 || vk == 0xFF || (shift & 6) != 0) { events.Add(KeyInput(0, value, 4)); events.Add(KeyInput(0, value, 6)); return; }
         if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 0));
         events.Add(KeyInput(vk, 0, 0)); events.Add(KeyInput(vk, 0, 2));
         if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 2));
+    }
+
+    // The character of a key while Caps Lock is on; flag 4 leaves the keyboard state of Windows alone.
+    private static bool Gives(char value, int vk, int shift, nint layout)
+    {
+        var state = new byte[256];
+        state[0x14] = 1; if ((shift & 1) != 0) state[0x10] = 0x80;
+        var text = new char[8];
+        return ToUnicodeEx((uint)vk, 0, state, text, text.Length, 4, layout) == 1 && text[0] == value;
     }
 
     // Alt chords and modified Escape stay with the engine, which owns the refusal of system combinations.
@@ -474,12 +489,13 @@ internal static partial class Program
         var hwnd = new nint(raw);
         GuardEnabled(hwnd, pid);
         var layout = GetKeyboardLayout(GetWindowThreadProcessId(hwnd, out _));
+        var capsLock = (GetKeyState(0x14) & 1) != 0;
         var batches = new List<List<Input>>();
         if (args[3] == "chord") batches.Add(ChordEvents(args[4], layout));
         else foreach (var chunk in TextChunks(args[4], DropsBursts(hwnd)))
         {
             var events = new List<Input>();
-            foreach (var value in chunk) AppendChar(events, value, layout);
+            foreach (var value in chunk) AppendChar(events, value, layout, capsLock);
             batches.Add(events);
         }
         // Nothing has been sent yet, so the engine may still apply its own foreground rules.
@@ -517,6 +533,12 @@ internal static partial class Program
         }
         Require(TextChunks("a\r\nb\ud83d\ude00c", true).SequenceEqual(["a", "\r", "b", "\ud83d\ude00", "c"]));
         Require(TextChunks(new string('a', 33), false).Select(chunk => chunk.Length).SequenceEqual([16, 16, 1]) && TextChunks(new string('a', PacedText + 1), true)[0].Length == 16);
+        // Under Caps Lock a letter gets the other Shift, a digit and a line end stay as they are.
+        var layout = GetKeyboardLayout(0);
+        int[] Typed(char value, bool capsLock) { var events = new List<Input>(); AppendChar(events, value, layout, capsLock); return events.Select(e => (e.Mouse.X & 0xFFFF) | e.Mouse.Y << 16).ToArray(); }
+        if (VkKeyScanEx('a', layout) == 0x41 && VkKeyScanEx('A', layout) == 0x141 && Gives('A', 0x41, 0, layout))
+            Require(Typed('a', true).SequenceEqual(Typed('A', false)) && Typed('A', true).SequenceEqual(Typed('a', false)));
+        Require(Typed('\r', true).SequenceEqual(Typed('\r', false)) && Typed(' ', true).SequenceEqual(Typed(' ', false)));
         var unicode = new List<Input>(); AppendChar(unicode, '\u6f22', 0);
         Require(unicode.Count == 2 && unicode[0].Mouse.X == 0x6f22 << 16 && unicode[0].Mouse.Y == 4 && unicode[1].Mouse.Y == 6);
     }
@@ -618,6 +640,8 @@ internal static partial class Program
     [DllImport("user32.dll")] private static extern nint GetWindowDpiAwarenessContext(nint hwnd);
     [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(nint context);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int ToUnicodeEx(uint key, uint scan, byte[] state, [Out] char[] text, int size, uint flags, nint layout);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
     [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PostMessage(nint hwnd, uint message, nint wide, nint place);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ScreenToClient(nint hwnd, ref Point point);
