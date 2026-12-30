@@ -293,7 +293,8 @@ const SETTINGS_AUMID = 'windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.wi
 const PACKAGED_NAMES = new Map([['settings', SETTINGS_AUMID]]);
 const AUMID = /^[A-Za-z0-9.-]{3,50}_[a-z0-9]{13}![A-Za-z][A-Za-z0-9.-]{0,63}$/;
 const SETTINGS_PAGES = Object.freeze(['display', 'sound', 'notifications', 'power', 'storage', 'about', 'bluetooth',
-  'network-status', 'personalization', 'dateandtime', 'windowsupdate']);
+  'network-status', 'personalization', 'dateandtime', 'windowsupdate',
+  'appsfeatures', 'startupapps', 'defaultapps']);
 function packagedTarget(app) {
   const page = /^ms-settings:(.*)$/i.exec(app);
   if (page) {

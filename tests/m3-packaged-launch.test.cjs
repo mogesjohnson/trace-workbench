@@ -179,3 +179,11 @@ test('doctor reports the packaged catalog and the URI allowlist', async t => {
   const { result } = await s.call('doctor');
   assert.deepEqual(result.structuredContent.launch, { catalog: ['app-paths', 'packaged'], shell: false, uri: 'allowlist' });
 });
+
+test('the installed apps, startup apps and default apps pages launch by name', async t => {
+  for (const page of ['appsfeatures', 'startupapps', 'defaultapps']) {
+    const s = await server(t, 'frame');
+    await s.call('launch', { app: `ms-settings:${page}` });
+    assert.deepEqual(s.state.activations, [[SETTINGS, `ms-settings:${page}`]]);
+  }
+});
