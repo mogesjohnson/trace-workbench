@@ -195,6 +195,10 @@ test('escape goes to a window without focus only while a menu of it that the cal
   // The unfolded list of a Store app: a window of the app's process, owned by the frame of another one.
   const list = { ...menu, kind: 'window', className: 'Xaml_WindowedPopupClass', pid: 9 }, folded = await run({ seen: [list] });
   assert.deepEqual([folded.result.performed, folded.keys, folded.engine], [true, 1, false]);
+  // Seen in Clock: Windows says the app's window has the focus, but no control of it does.
+  const nameless = await run({ seen: [list], focus: { hasFocus: true, element: null } }), bare = await run({ seen: [], focus: { hasFocus: true, element: null } });
+  assert.deepEqual([nameless.result.performed, nameless.keys, nameless.engine], [true, 1, false], String(nameless.result.message));
+  assert.deepEqual([bare.result.code, bare.keys, bare.engine], ['focus_not_acquired', 0, false]);
   const cases = { 'a list not owned': { seen: [{ ...list, relation: 'same-thread-popup' }] }, 'a tip of that class': { seen: [{ ...list, kind: 'tooltip' }] }, 'a list that is gone': { seen: [list], now: [] }, 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
     'not owned': { seen: [{ ...menu, relation: 'same-thread-popup' }] }, 'a tooltip': { seen: [{ ...menu, kind: 'tooltip' }] }, 'other key': { key: 'enter' }, 'chord': { key: 'ctrl+a' }, 'unreadable': { readFails: true } };
   for (const [name, options] of Object.entries(cases)) {

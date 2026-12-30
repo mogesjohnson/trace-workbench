@@ -1299,9 +1299,9 @@ class WinappBackend {
         const whole = await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true, interactiveOnly: observation.interactiveOnly === true });
         focused = await this.focused(window, signal, whole.elements, whole);
       }
-      // An open WinUI menu holds the focus in its own popup window, so the target has none. Escape is
+      // An open WinUI menu holds the focus in its own popup window, so the target has none, or none on a control (Store apps). Escape is
       // the key that closes it, and it is sent only while a menu the caller has seen is still there.
-      menuEscape = !focused.hasFocus && await this.closesSeenMenu(window, signal, observation, action);
+      menuEscape = !focused.elementId && await this.closesSeenMenu(window, signal, observation, action);
       if (!focused.hasFocus && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be verified inside the exact selected window.');
       if (observation.focused?.hasFocus && observation.focused.elementId !== focused.elementId) fail('focus_changed', 'Focused control changed since observation. Observe again.');
       if (!focused.elementId && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be bound to an observed control inside the exact selected window.');
