@@ -370,3 +370,11 @@ test('a window that was there before, or of another process, is never taken over
     assert.deepEqual(c.log.filter(([what]) => what === 'open'), [['open', '7']]);
   }
 });
+
+test('a control is found without the colon its name ends with; the name without a colon wins', async () => {
+  const c = fake({ screens: [[item('a', 'Font :', 'ComboBox')], [item('b', 'Size', 'ComboBox'), item('d', 'Size:', 'ComboBox')], [item('x', 'done', 'Text')]], leads: { a: 1, b: 2 } });
+  const r = await run(c, [{ click: 'font' }, { click: 'size' }]);
+  assert.equal(r.outcome, 'completed', JSON.stringify(r));
+  const two = await run(fake({ screens: [[item('a', 'Size :', 'ComboBox'), item('b', 'Size:', 'ComboBox')]] }), [{ click: 'size', waitMs: 1 }]);
+  assert.equal(two.stopped.reason, 'name_not_single');
+});

@@ -19,6 +19,7 @@ const program = window => String(window?.processName ?? '').toLowerCase().replac
 // "Save as...", "&Save", "Bold (Ctrl+B)" and "Copy\tCtrl+C" are the names a person would say without the extras.
 const plain = name => String(name ?? '').replace(/\t.*$/, '').replace(/\s*\((?:(?:ctrl|alt|shift|win)\+)+[^)]*\)\s*$/i, '')
   .replace(/&(?=\S)/g, '').replace(/\s*(?:\.{3}|\u2026)\s*$/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const bare = name => plain(name).replace(/(\S)\s*[:\uff1a]$/, '$1');
 const visible = item => item.offscreen !== true && !(item.bounds && (item.bounds.width <= 0 || item.bounds.height <= 0));
 
 // Windows can list one element twice, by two paths (an item of an open MenuStrip menu): same id, same place. Two elements never share both.
@@ -27,7 +28,10 @@ const once = items => items.filter((item, at) => items.findIndex(other => other.
 function matching(elements, name, { kind, types = USABLE } = {}) {
   const able = once((elements ?? []).filter(item => visible(item) && item.enabled !== false && types.has(item.controlType) && (!kind || item.controlType === kind)));
   const exact = able.filter(item => item.name === name);
-  return exact.length ? exact : able.filter(item => item.name && plain(item.name) === plain(name));
+  if (exact.length) return exact;
+  const same = able.filter(item => item.name && plain(item.name) === plain(name));
+  // "Font :" is the name of the box a person calls Font. Asked last, so a name without the colon always wins.
+  return same.length ? same : able.filter(item => item.name && bare(item.name) === bare(name));
 }
 // Looking harms nothing, so wait and read also accept a name that only contains the words. What a field
 // holds does not count: words just typed into a search box would pass for the result.
