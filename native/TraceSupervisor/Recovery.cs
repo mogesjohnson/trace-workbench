@@ -109,7 +109,7 @@ internal static class RecoveryStore
             InputState.EnsureObservable();
             using var supervisor = record.Supervisor.OpenExact();
             using var child = record.Child?.OpenExact();
-            return new { recoveryRequired = true, ready = false, code = "input_recovery_required", phase = record.Phase,
+            return new { recoveryRequired = true, ready = false, code = "input_recovery_required", phase = record.Phase, reason = record.Reason,
                 supervisorAlive = supervisor is not null, childAlive = child is not null,
                 sameSession = record.Supervisor.Session == ProcessIdentity.Self().Session,
                 declaredKeysDown = InputState.Expand(record.Keys).Where(InputState.IsDown).ToArray() };

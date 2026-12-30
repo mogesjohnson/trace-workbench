@@ -67,6 +67,6 @@ test('item 20: the contract lists exactly the registered tools', async t => {
   const client = await connect(t, async () => ({ ready: true }));
   const registered = (await client.listTools()).tools.map(tool => tool.name).sort();
   const contract = fs.readFileSync(path.join(__dirname, '..', 'docs', 'COMPATIBILITY.md'), 'utf8');
-  const sentence = contract.split('\n').find(line => line.startsWith('The seven tools are '));
+  const sentence = contract.split('\n').find(line => line.startsWith('The eight tools are '));
   assert.deepEqual(sentence.match(/trace_computer_[a-z_]+/g).sort(), registered);
 });

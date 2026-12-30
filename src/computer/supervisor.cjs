@@ -265,7 +265,8 @@ class NativeSupervisor {
       if (this.child.stdin.destroyed) throw failure('supervisor_disconnected', 'Native close acknowledgment is unavailable.');
       const result = await this.request('close', {}, { deadlineMs: 19000 });
       if (result.closed !== true || result.cleanup !== 'confirmed') {
-        throw failure('input_recovery_required', 'Native close did not confirm input cleanup. Inspect recovery before further input.');
+        throw failure('input_recovery_required', 'Native close did not confirm input cleanup. Inspect recovery before further input.',
+          { native: { phase: result.phase ?? null, reason: result.reason ?? null } });
       }
     } catch (caught) { error = caught; }
     // Always drain the owner, preserving a close failure even if exit succeeds.

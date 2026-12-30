@@ -15,7 +15,19 @@ Keep an explicit checklist of requested effects, their grounded action steps, ta
 
 ## Native observe and act
 
-Read [operation-and-recovery.md](references/operation-and-recovery.md) before native input or when resuming interrupted work.
+**First choice: `trace_computer_do`, the whole order in one call.** When the host lists it and the names on screen are known or can be guessed, send every step at once instead of looking first. A model turn costs several seconds; a step costs about 0.3 s. For a right-click menu: `{ click: "name", button: "right" }`, then `{ click: "item" }` or `{ read: "*" }`.
+
+- Example: `{"app":"notepad","steps":[{"click":"Add New Tab"},{"wait":"Untitled"},{"type":"Hello"},{"click":"File"},{"click":"Page setup"},{"wait":"Orientation"}]}`. In a browser window: `{"windowId":"...","steps":[{"go":"https://en.wikipedia.org/"},{"type":"Grace Hopper","into":"Search Wikipedia"},{"key":"enter"},{"wait":"Early life"}]}`.
+- It starts or finds the window, opens and closes its own session and waits for each name. No doctor, list or look is needed before it. Close an open session first.
+- When a step opens another window of the same program (Properties of a file), the next steps act in that window; once it closes, the order goes on in the window before it. So keep it in one order: `{"click":"Properties"},{"read":"*"},{"click":"Cancel"},{"read":"*"}`. `opened` lists such windows.
+- End with a `wait` or `read` that only the wanted result can satisfy: that is the check of the effect. Words you have just typed prove nothing, they are also in the field.
+- The answer ends with the names on screen and, for a page, its `headings`. For text you cannot name beforehand, end with `{"read":"*"}`: it returns the title, the text on screen and, outside a browser, the controls with their state (chosen, ticked, greyed out) and what each field holds (`value`; a password field gives none). `menu` names the open menu and its items: click one of them or press escape first, since the rest of the window is out of reach until then. `complete: true` means Windows reports nothing else in that window: do not look again. No session is needed for that.
+- An `error` with an `order` part: the order's session did not close cleanly. The steps in `order` are done; recover before any further input.
+- `stopped` names the step and the names on screen. The steps listed are done: send only the rest, with a name from that list. After outcome `unknown`, look first.
+- An app may open with the person's own documents: make a new tab or document before typing, and never clear or close what you did not create.
+- Use the single tools below when a control has no name, for pointer work (drag, place on a picture), or when the next step depends on what a look shows.
+
+Read [operation-and-recovery.md](references/operation-and-recovery.md) before native input with the single tools or when resuming interrupted work.
 
 1. Call `trace_computer_doctor`; resolve its concrete readiness problem before taking native ownership. Its `support` is compact (action names and a digest); pass `verbose: true` only to inspect action rules. Independent ready API work may continue within the recovery scope.
 2. Discover the exact window with `trace_computer_list_windows`, narrowed by `processName` or `title`. If the app needs starting, use the launch routing in the readiness reference. Pass the exact returned window ID to `trace_computer_open_session`. The screen-edge glow marks the active desktop input lease.

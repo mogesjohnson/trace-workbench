@@ -6,6 +6,10 @@ const { createHash, randomUUID } = require('node:crypto');
 const { WinappBackend, verifyFiles, verifyBridgeFiles } = require('../computer/winapp-backend.cjs');
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const canonical = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+// Where a program's registration is read: the bridge verb of each source.
+const SOURCES = Object.freeze({ 'app-paths': 'apps', 'start-menu': 'start-menu' });
+// A shell page that explorer.exe shows. The bridge only names the page; its argument is fixed here.
+const PAGES = Object.freeze({ 'control-panel': 'shell:::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}' });
 const digest = value => createHash('sha256').update(value).digest('hex');
 
 function createInstalledApplications({ backend = new WinappBackend(), lease = backend.supervisor,
@@ -24,32 +28,39 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
     if (!value || !Array.isArray(value.applications) || value.applications.length > 2000 || typeof value.partial !== 'boolean'
       || typeof value.coverage !== 'string' || !Array.isArray(value.issues) || value.issues.length > 16
       || value.issues.some(issue => typeof issue !== 'string' || issue.length > 1024)) fail('invalid_app_catalog', 'Malformed native application inventory.');
+    if (value.others !== undefined && (!Array.isArray(value.others) || value.others.length > 2000
+      || value.others.some(row => !row || typeof row.name !== 'string' || typeof row.kind !== 'string'))) fail('invalid_app_catalog', 'Malformed native application inventory.');
     return value;
   }
   // `match` narrows discovery to matching registrations, so one launch does not verify the whole catalog.
-  async function discover({ signal, match } = {}) {
+  async function discover({ signal, match, source = 'app-paths' } = {}) {
+    if (!Object.hasOwn(SOURCES, source)) fail('invalid_application_request', 'Unknown application source.');
     if (busy) fail('application_busy', 'A launch or discovery is already in flight.');
     busy = true; apps.clear();
     try {
-      await verify(); const native = inventory(await backend.bridge('apps', null, signal));
-      const windows = await backend.listWindows({ signal }), next = new Map(); let skipped = 0;
+      await verify(); const native = inventory(await backend.bridge(SOURCES[source], null, signal));
+      // A listing takes most of a second, so it waits until an application is found.
+      let windows; const next = new Map(); let skipped = 0;
       for (const row of native.applications) {
         signal?.throwIfAborted();
         if (!row || typeof row.name !== 'string' || typeof row.registration !== 'string' || row.registration.length > 1024) fail('invalid_app_catalog', 'Malformed registration evidence.');
+        if (row.page !== undefined && !Object.hasOwn(PAGES, row.page)) fail('invalid_app_catalog', 'Malformed registration evidence.');
         if (match && !match(row)) continue;
         let actual; try { actual = await file(row.executable); } catch { skipped++; continue; }
-        const appId = `app:${digest(canonical(actual.executable) + ':' + actual.fingerprint)}`;
+        const appId = `app:${digest(canonical(actual.executable) + ':' + actual.fingerprint + (row.page ? ':' + row.page : ''))}`;
         if (next.has(appId)) continue;
+        windows ??= await backend.listWindows({ signal });
         const related = [];
         for (const window of windows) {
           if (!window.processCreationTime || !window.executable) continue;
           try { if (canonical(await fs.realpath(window.executable)) === canonical(actual.executable)) related.push({ ...window }); } catch { /* Unreadable path cannot establish an app relationship. */ }
         }
-        next.set(appId, { appId, name: row.name.slice(0, 512), ...actual, registration: row.registration,
+        next.set(appId, { appId, name: row.name.slice(0, 512), source, ...actual, ...(row.page ? { page: row.page } : {}), registration: row.registration,
           registeredPath: row.executable, windows: related, verification: 'canonical-regular-exe' });
       }
       apps = next;
-      return { applications: [...apps.values()].map(({ fingerprint, registeredPath, ...app }) => app),
+      return { applications: [...apps.values()].map(({ fingerprint, registeredPath, source: _source, ...app }) => app),
+        ...(native.others ? { others: native.others, names: native.applications.map(row => ({ name: row.name, executable: row.executable })) } : {}),
         coverage: native.coverage, partial: native.partial || skipped > 0, issues: native.issues, skipped };
     } finally { busy = false; }
   }
@@ -62,8 +73,8 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
     if (!lease?.acquire || !lease?.release || !lease?.assert) fail('supervision_required', 'App launch needs native desktop ownership.');
     busy = true; const owner = randomUUID(); let acquired = false, child, result, deadline;
     try {
-      await verify(); const app = apps.get(appId), native = inventory(await backend.bridge('apps', null, signal));
-      if (!native.applications.some(row => row.registration === app.registration && row.executable === app.registeredPath)) fail('application_changed', 'Registration changed before launch.');
+      await verify(); const app = apps.get(appId), native = inventory(await backend.bridge(SOURCES[app.source], null, signal));
+      if (!native.applications.some(row => row.registration === app.registration && row.executable === app.registeredPath && row.page === app.page)) fail('application_changed', 'Registration changed before launch.');
       const actual = await file(app.registeredPath);
       if (canonical(actual.executable) !== canonical(app.executable) || actual.fingerprint !== app.fingerprint) fail('application_changed', 'Executable changed before launch.');
       await lease.acquire(owner); acquired = true; await lease.assert(owner);
@@ -76,7 +87,9 @@ function createInstalledApplications({ backend = new WinappBackend(), lease = ba
       deadline = AbortSignal.timeout(timeoutMs);
       const active = AbortSignal.any([held, deadline]);
       active.throwIfAborted(); attempted.add(appId);
-      child = spawnImpl(app.executable, [], { shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
+      // Detached: Node on Windows holds every other child in a job that ends with Node, so the
+      // program the user asked for would close together with TRACE.
+      child = spawnImpl(app.executable, app.page ? [PAGES[app.page]] : [], { detached: true, shell: false, windowsHide: false, cwd: path.dirname(app.executable), stdio: 'ignore' });
       child.on('error', () => {});
       let exited = false; const exit = new Promise(resolve => child.once('exit', () => { exited = true; resolve(); }));
       await new Promise((resolve, reject) => {

@@ -36,7 +36,9 @@ test('offscreen nodes are omitted by default, counted, and kept descendants atta
   const tree=()=>[node('root',[off(node('tabs',[off(node('tab1')),node('visible')])),node('ok')])];
   const result=await fixture(tree());
   assert.deepEqual(result.elements.map(e=>[e.id,e.treeNodeId,e.parentNodeId]),[['root','n0',null],['visible','n1','n0'],['ok','n2','n0']]);
-  assert.equal(result.offscreenOmitted,2); assert.equal(result.includeOffscreen,false);
+  assert.equal(result.offscreenOmitted,2); assert.deepEqual(result.offscreenUnder,{n0:2}); assert.equal(result.includeOffscreen,false);
+  const native=await fixture([node('root',[Object.assign(node('kept'),{offscreenLeftOut:3}),off(Object.assign(node('gone',[node('seen')]),{offscreenLeftOut:2}))])]);
+  assert.deepEqual(native.offscreenUnder,{n0:3,n1:3});
   const all=await fixture(tree(),{includeOffscreen:true});
   assert.deepEqual(all.elements.map(e=>e.id),['root','tabs','tab1','visible','ok']);
   assert.equal(all.offscreenOmitted,0); assert.equal(all.elements[1].offscreen,true);

@@ -207,6 +207,8 @@ async function desktop(t) {
     async bridge(verb, _window, _signal, args) {
       if (verb === 'apps') return { applications: [{ name: 'notepad.exe', executable, registration: 'App Paths/notepad.exe' },
         { name: 'firefox.exe', executable: path.join(directory, 'WindowsApps', 'firefox.exe'), registration: 'App Paths/firefox.exe' }], coverage: 'App Paths', partial: false, issues: [] };
+      if (verb === 'start-menu') return { applications: [{ name: 'System Notes', executable, registration: 'Start menu/notes' }],
+        others: [{ name: 'Calculator', kind: 'store', aumid: 'Trace.Calculator_8wekyb3d8bbwe!App' }, { name: 'Task List', kind: 'arguments', aumid: null }], coverage: 'Start menu', partial: false, issues: [] };
       assert.equal(verb, 'process'); assert.deepEqual(args, ['400']);
       return { pid: 400, processCreationTime: '300', sessionId: 1, executable };
     },
@@ -259,6 +261,8 @@ test('P2-3: URIs, paths and unverifiable packaged EXEs are reported; an unknown 
   assert.equal(await code('ms-settings:'), 'application_unsupported');
   assert.equal(await code('C:\\Windows\\notepad.exe'), 'application_unsupported');
   assert.equal(await code('calc'), 'unknown_application');
+  assert.match(JSON.parse(text(await d.call('launch', { app: 'calc' }))).error.message, /Near names: Calculator\./);
+  assert.equal(await code('Task List'), 'application_unsupported');
   const firefox = JSON.parse(text(await d.call('launch', { app: 'firefox' }))).error;
   assert.equal(firefox.code, 'unknown_application'); assert.match(firefox.message, /WindowsApps/);
   d.state.fault = 'no-window';
@@ -266,6 +270,14 @@ test('P2-3: URIs, paths and unverifiable packaged EXEs are reported; an unknown 
   assert.equal(unknown.structuredContent.outcome, 'unknown'); assert.equal(unknown.structuredContent.code, 'application_timeout');
   assert.equal(await code('notepad'), 'application_already_attempted');
   assert.equal(d.state.spawns.length, 1);
+});
+
+test('a program without an App Paths name starts by its Start menu name', async t => {
+  const d = await desktop(t);
+  const result = await d.call('launch', { app: 'system notes' });
+  assert.equal(result.structuredContent.outcome, 'launched', text(result));
+  // The temporary folder may be given in its short form, so the file is compared by its real path.
+  assert.deepEqual(d.state.spawns, [{ file: await fs.realpath(d.executable), args: [], shell: false }]);
 });
 
 test('P2-4 bar: Save As is completed in its owned modal without close, re-list or re-open', async t => {

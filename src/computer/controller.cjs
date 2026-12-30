@@ -8,6 +8,7 @@ const { version: packageVersion } = require('../../package.json');
 const { schema: skillBundleSchema } = require('../../skills/trace-computer-use/manifest.json');
 const { SUPERVISOR_VERSION } = require('./supervisor.cjs');
 const { DesktopLease } = require('./lease.cjs');
+const { chooseStartMenu } = require('./start-menu.cjs');
 const { ActivityIndicator } = require('./activity-indicator.cjs');
 const { parseAction, validateAction, actionSupport, compactSupport, coordinateContract } = require('./action-contract.cjs');
 const { createObservationMetrics, measure, count } = require('./observation-metrics.cjs');
@@ -26,6 +27,8 @@ function safeError(error) {
   if (error.details?.reason === 'not_in_observed_tree') result.reason = 'not_in_observed_tree';
   if (Array.isArray(error.cleanupCodes)) result.cleanupCodes = error.cleanupCodes
     .filter(code => typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)).slice(0, 8);
+  const native = error.details?.native; // why the native owner kept its lock: fixed words only
+  if (native) result.native = Object.fromEntries(['phase', 'reason'].filter(key => typeof native[key] === 'string' && /^[a-z_]{1,64}$/.test(native[key])).map(key => [key, native[key]]));
   const recovery = error.details?.recovery;
   if (recovery && typeof recovery.attempted === 'boolean') {
     result.recovery = { attempted: recovery.attempted };
@@ -145,10 +148,11 @@ function elementDiff(before = [], after = []) {
   for (const [id, item] of now) {
     const prior = old.get(id);
     if (!prior) { added.push({ id, name: short(item.name), controlType: item.controlType }); continue; }
-    const fields = ['name', 'enabled', 'offscreen', 'toggleState', 'expandState'].filter(key => prior[key] !== item[key]);
+    const fields = ['name', 'enabled', 'offscreen', 'toggleState', 'expandState', 'selected'].filter(key => prior[key] !== item[key]);
     if (!sameRect(prior.bounds, item.bounds)) fields.push('bounds');
     if (fields.length) changed.push({ id, fields, ...(fields.includes('name') ? { name: short(item.name) } : {}),
-      ...(fields.includes('toggleState') ? { toggleState: item.toggleState } : {}), ...(fields.includes('expandState') ? { expandState: item.expandState } : {}) });
+      ...(fields.includes('toggleState') ? { toggleState: item.toggleState } : {}), ...(fields.includes('expandState') ? { expandState: item.expandState } : {}),
+      ...(fields.includes('selected') ? { selected: item.selected === true } : {}) });
   }
   for (const id of old.keys()) if (!now.has(id)) removed.push(id);
   const truncated = added.length > DIFF_LIMIT || removed.length > DIFF_LIMIT || changed.length > DIFF_LIMIT;
@@ -278,7 +282,7 @@ const ownsModal = (owner, window) => window.ownerWindowId === owner.id && window
   && window.processCreationTime === owner.processCreationTime && !listingNoise(window) && window.identity?.available !== false;
 const modalSummary = window => ({ windowId: window.id, title: listedWindow(window).title, width: window.bounds?.width ?? null, height: window.bounds?.height ?? null });
 // Launch names come from the App Paths catalog: an EXE name, `.exe` optional, without a path or URI.
-const LAUNCH_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}$/;
+const LAUNCH_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._+\-()&',]{0,63}$/u;
 const launchName = value => String(value).toLowerCase().replace(/\.exe$/, '');
 // Live 2026-11-03: a window listing takes about 0.7 s and a handed-off window can take several
 // seconds to appear, so launch uses the launcher's largest allowed deadline.
@@ -289,7 +293,8 @@ const SETTINGS_AUMID = 'windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.wi
 const PACKAGED_NAMES = new Map([['settings', SETTINGS_AUMID]]);
 const AUMID = /^[A-Za-z0-9.-]{3,50}_[a-z0-9]{13}![A-Za-z][A-Za-z0-9.-]{0,63}$/;
 const SETTINGS_PAGES = Object.freeze(['display', 'sound', 'notifications', 'power', 'storage', 'about', 'bluetooth',
-  'network-status', 'personalization', 'dateandtime', 'windowsupdate']);
+  'network-status', 'personalization', 'dateandtime', 'windowsupdate',
+  'appsfeatures', 'startupapps', 'defaultapps']);
 function packagedTarget(app) {
   const page = /^ms-settings:(.*)$/i.exec(app);
   if (page) {
@@ -299,6 +304,12 @@ function packagedTarget(app) {
   if (AUMID.test(app)) return { aumid: app, name: app.toLowerCase() };
   const known = PACKAGED_NAMES.get(app.toLowerCase());
   return known ? { aumid: known, name: app.toLowerCase() } : null;
+}
+
+async function startMenuEntry(catalog, wanted, unverified, signal) {
+  // The match is asked per row; the choice needs the whole list, so it is made on the names first.
+  const listed = await catalog.discover({ signal, source: 'start-menu', match: row => launchName(row.name) === wanted || launchName(path.win32.basename(row.executable)) === wanted });
+  return chooseStartMenu(listed, wanted, { unverified });
 }
 
 function createComputerController(options = {}) {
@@ -331,10 +342,10 @@ function createComputerController(options = {}) {
     if (result.outcome !== 'launched') {
       return { outcome: result.outcome, app: target.name, ...(result.code ? { code: result.code } : {}), ...(result.cleanup ? { cleanup: result.cleanup } : {}),
         nextStep: result.outcome === 'unknown' ? 'The app may have started. List windows before deciding; it is not relaunched automatically.'
-          : result.code === 'already_running' ? 'The app is already open and was not touched. TRACE does not adopt windows it did not start.' : 'Nothing was started.' };
+          : result.code === 'protected_window' ? 'The app is a terminal or Claude and was not touched.' : 'Nothing was started.' };
     }
     for (const window of result.windows) discovered.set(window.id, window);
-    return { outcome: 'launched', app: target.name, pid: result.process.pid, ...(result.ownership === 'handed-off' ? { handedOff: true } : {}),
+    return { outcome: 'launched', app: target.name, pid: result.process.pid, ...(result.alreadyOpen ? { alreadyOpen: true } : {}), ...(result.ownership === 'handed-off' ? { handedOff: true } : {}),
       windows: result.windows.map(listedWindow), cleanup: result.cleanup };
   }
 
@@ -676,6 +687,7 @@ function createComputerController(options = {}) {
       coordinateSpace: 'window-local-physical-pixels', coordinates: coordinateContract(bounds, snapshot.dpi, screenshot, snapshot.dpiAwareness), captureMethod: snapshot.captureMethod ?? 'native-window',
       accessibility: { truncated: snapshot.truncated === true, depth: snapshot.depth, ...(snapshot.pageLoading === true ? { pageLoading: true } : {}),
         ...(Number.isInteger(snapshot.offscreenOmitted) && snapshot.offscreenOmitted > 0 ? { offscreenOmitted: snapshot.offscreenOmitted } : {}),
+        ...(snapshot.offscreenUnder ? { offscreenUnder: snapshot.offscreenUnder } : {}),
         ...(rootElementId === undefined ? {} : { rootElementId }), ...(interactiveOnly ? { interactiveOnly: true } : {}),
         ...(Array.isArray(snapshot.hierarchy) && snapshot.hierarchy.length ? { hierarchy: snapshot.hierarchy } : {}) },
       ...(documentElementId === undefined ? {} : { documentRead: snapshot.documentRead }),
@@ -872,10 +884,12 @@ function createComputerController(options = {}) {
         if (uncertainLaunches.has(wanted)) throw fail('application_already_attempted', 'The last launch of this app had an unknown outcome. List windows instead of relaunching.');
         const catalog = createApplications();
         const listed = await catalog.discover({ signal, match: row => launchName(row.name) === wanted });
-        const matches = listed.applications.filter(item => launchName(item.name) === wanted);
-        if (!matches.length) throw fail('unknown_application', listed.skipped
-          ? 'This app is registered, but its EXE cannot be verified (packaged apps under WindowsApps may be unreadable).'
-          : 'No App Paths registration has this name.');
+        let matches = listed.applications.filter(item => launchName(item.name) === wanted);
+        if (!matches.length) {
+          const found = await startMenuEntry(catalog, wanted, listed.skipped > 0, signal);
+          if (found.aumid) return launchPackaged({ aumid: found.aumid, name: wanted }, signal);
+          matches = [found];
+        }
         if (matches.length > 1) throw fail('ambiguous_application', 'Several registered EXEs have this name.');
         const result = await catalog.launch(matches[0].appId, { signal });
         if (result.outcome === 'unknown') uncertainLaunches.add(wanted);

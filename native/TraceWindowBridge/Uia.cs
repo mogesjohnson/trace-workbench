@@ -26,7 +26,7 @@ internal static partial class Program
     };
     private const int UiaRuntimeId = 30000, UiaBounds = 30001, UiaProcessId = 30002, UiaControlType = 30003, UiaName = 30005, UiaEnabled = 30010, UiaAutomationId = 30011, UiaClassName = 30012,
         UiaPassword = 30019, UiaOffscreen = 30022, HasExpand = 30028, HasInvoke = 30031, HasSelectionItem = 30036, HasToggle = 30041, HasValue = 30043, ValueValue = 30045,
-        ExpandState = 30070, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, UiaAriaRole = 30101, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
+        ExpandState = 30070, IsSelected = 30079, ToggleState = 30086, UiaLegacyDescription = 30093, UiaFullDescription = 30159, UiaAriaRole = 30101, ScopeElement = 1, ScopeChild = 2, ScopeDescendants = 4, ScopeSubtree = 7;
     private const int MaxUiaNodes = 60000, MaxUiaDepth = 64, MaxUiaReply = 1500000;
     private static readonly JsonSerializerOptions UiaJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         MaxDepth = 256, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -44,13 +44,17 @@ internal static partial class Program
         public string? AutomationId { get; set; }
         public string? ClassName { get; set; }
         public string? Value { get; set; }
+        // What a field holds, for the caller. Never set for a password field or anything inside one.
+        public string? FieldValue { get; set; }
         public string? ToggleState { get; set; }
+        public bool? Selected { get; set; }
         public string? ExpandState { get; set; }
         public bool? Heading { get; set; }
         public bool IsEnabled { get; set; }
         public bool IsOffscreen { get; set; }
         public bool IsInvokable { get; set; }
         public bool? HasMoreChildren { get; set; }
+        public int? OffscreenLeftOut { get; set; }
         public int X { get; set; }
         public int Y { get; set; }
         public int Width { get; set; }
@@ -75,7 +79,7 @@ internal static partial class Program
         return request;
     }
     private static IUIAutomationCacheRequest NodeCache(int scope) => UiaCache(scope, UiaRuntimeId, UiaBounds, UiaControlType, UiaName, UiaEnabled, UiaAutomationId, UiaClassName,
-        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, ToggleState, UiaAriaRole);
+        UiaOffscreen, HasExpand, HasInvoke, HasSelectionItem, HasToggle, HasValue, ValueValue, ExpandState, IsSelected, ToggleState, UiaAriaRole, UiaPassword);
 
     private static string? Filled(string? value) => string.IsNullOrEmpty(value) ? null : value;
     private static string? SelectorName(string? value)
@@ -92,6 +96,12 @@ internal static partial class Program
         return $"{SelectorPrefixes.GetValueOrDefault(type, "elm")}-{(label is null ? "" : label + "-")}{((uint)hash).ToString("x8", CultureInfo.InvariantCulture)[4..8]}";
     }
 
+    private const int MaxFieldValue = 500;
+    private static readonly HashSet<string> ValueFields = ["Edit", "ComboBox", "Spinner", "Slider"];
+    // A cut value ends in an ellipsis, so it is not taken for the whole.
+    private static string? FieldText(string type, string? value) => value is null || !ValueFields.Contains(type) ? null
+        : value.Length > MaxFieldValue ? value[..MaxFieldValue] + "…" : value;
+
     private static UiaNode ReadNode(IUIAutomationElement element)
     {
         bool Has(int property) => element.GetCachedPropertyValue(property) is true;
@@ -100,11 +110,13 @@ internal static partial class Program
         var node = new UiaNode { Element = element, Type = id >= 0 && id < ControlTypes.Length ? ControlTypes[id] : $"Unknown({id + 50000})", Name = Filled(element.CachedName),
             AutomationId = Filled(element.CachedAutomationId), ClassName = Filled(element.CachedClassName), IsEnabled = element.CachedIsEnabled != 0, IsOffscreen = element.CachedIsOffscreen != 0,
             X = rect.Left, Y = rect.Top, Width = rect.Right - rect.Left, Height = rect.Bottom - rect.Top };
-        if (Has(HasValue)) node.Value = Filled(element.GetCachedPropertyValue(ValueValue) as string);
+        if (Has(HasValue) && !Has(UiaPassword)) node.Value = Filled(element.GetCachedPropertyValue(ValueValue) as string);
         if (Has(HasToggle)) node.ToggleState = element.GetCachedPropertyValue(ToggleState) switch { 0 => "off", 1 => "on", 2 => "indeterminate", _ => null };
         if (Has(HasExpand)) node.ExpandState = element.GetCachedPropertyValue(ExpandState) switch { 0 => "collapsed", 1 => "expanded", _ => null };
         // The level is left out: Firefox does not report it.
         if (element.GetCachedPropertyValue(UiaAriaRole) is "heading") node.Heading = true;
+        // Only said when true, so an observation does not grow with every row that is not chosen.
+        if (Has(HasSelectionItem) && element.GetCachedPropertyValue(IsSelected) is true) node.Selected = true;
         node.IsInvokable = node.ToggleState is not null || node.ExpandState is not null || Has(HasInvoke) || Has(HasSelectionItem);
         if (element.GetCachedPropertyValue(UiaRuntimeId) is int[] runtimeId) node.Selector = node.Slug = SelectorOf(node.Type, node.AutomationId, node.Name, runtimeId);
         return node;
@@ -118,6 +130,7 @@ internal static partial class Program
         var top = Automation.ElementFromHandleBuildCache(hwnd, NodeCache(ScopeSubtree)) ?? throw NotServed("The window has no UIA root.");
         var all = new List<UiaNode>();
         var counts = new Dictionary<string, int>();
+        var unnumbered = new HashSet<UiaNode>();
         // The one request already holds the whole subtree, so nodes past the depth are counted from it.
         void Count(IUIAutomationElementArray children)
         {
@@ -128,10 +141,18 @@ internal static partial class Program
                 if (child.GetCachedChildren() is { Length: > 0 } below) Count(below);
             }
         }
-        UiaNode Visit(IUIAutomationElement element, int level)
+        UiaNode Visit(IUIAutomationElement element, int level, int[] place, bool secret)
         {
             if (all.Count >= MaxUiaNodes) throw NotServed("The UIA tree exceeds its node bound.");
             var node = ReadNode(element); all.Add(node);
+            // Only here, where every parent is known: the inner box of a password field may not say that it is one.
+            secret = secret || element.GetCachedPropertyValue(UiaPassword) is true;
+            if (secret) node.Value = null;
+            else if (element.GetCachedPropertyValue(HasValue) is true) node.FieldValue = FieldText(node.Type, element.GetCachedPropertyValue(ValueValue) as string);
+            // Menu items of older Windows Forms programs have no RuntimeId. Their place below the nearest element
+            // that has one names them; Recheck refuses such an id, so every use reads the whole tree again.
+            if (element.GetCachedPropertyValue(UiaRuntimeId) is int[] own && own.Length > 0) place = own;
+            else { node.Selector = node.Slug = SelectorOf(node.Type, node.AutomationId, node.Name, place); unnumbered.Add(node); }
             if (level > 0 && node.AutomationId is { } named) counts[named] = counts.GetValueOrDefault(named) + 1;
             var children = element.GetCachedChildren();
             var count = children?.Length ?? 0;
@@ -139,12 +160,25 @@ internal static partial class Program
             // Below the levels the caller asked for, a very large window is cut short instead of refused.
             if (level >= depth || (level >= needed && all.Count + count > MaxUiaNodes)) { node.HasMoreChildren = true; Count(children!); return node; }
             node.Children = new List<UiaNode>(count);
-            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1));
+            for (var i = 0; i < count; i++) node.Children.Add(Visit(children!.GetElement(i), level + 1, [.. place, i], secret));
             return node;
         }
-        var root = Visit(top, 0);
+        var root = Visit(top, 0, [], false);
+        foreach (var menu in RightClickMenus(hwnd))
+            if (Automation.ElementFromHandleBuildCache(menu, NodeCache(ScopeSubtree)) is { } popup) (root.Children ??= []).Add(Visit(popup, 1, [0, (int)menu], false));
+        // Those programs also report the items of an open menu as off screen, because they lie outside the menu bar, and
+        // never say that the menu is open. It is when a drop-down is on screen that holds every one of its items.
+        var dropDowns = root.Children?.Where(node => node.Type == "Menu" && !node.IsOffscreen && node.Width > 0 && node.Height > 0).ToList() ?? [];
+        if (dropDowns.Count > 0) foreach (var menu in unnumbered)
+        {
+            if (menu.Type != "MenuItem" || menu.Children?.Where(node => node.Type == "MenuItem").ToList() is not { Count: > 0 } items) continue;
+            if (!items.All(unnumbered.Contains) || !dropDowns.Any(drop => items.All(item => item.Width > 0 && item.Height > 0 && item.X >= drop.X && item.Y >= drop.Y
+                && item.X + item.Width <= drop.X + drop.Width && item.Y + item.Height <= drop.Y + drop.Height))) continue;
+            menu.ExpandState ??= "expanded";
+            foreach (var item in items) item.IsOffscreen = false;
+        }
         kept = (hwnd, all);
-        foreach (var node in all) if (node.AutomationId is { } own && counts.GetValueOrDefault(own) == 1) node.Selector = own;
+        foreach (var node in all) if (node.AutomationId is { } single && counts.GetValueOrDefault(single) == 1) node.Selector = single;
         return (root, all);
     }
 
@@ -226,8 +260,8 @@ internal static partial class Program
     }
     private static UiaNode Copy(UiaNode node, List<UiaNode>? children) => new()
     {
-        Element = node.Element, Selector = node.Selector, Type = node.Type, Name = node.Name, AutomationId = node.AutomationId, ClassName = node.ClassName, Value = node.Value,
-        ToggleState = node.ToggleState, ExpandState = node.ExpandState, Heading = node.Heading, IsEnabled = node.IsEnabled, IsOffscreen = node.IsOffscreen, IsInvokable = node.IsInvokable,
+        Element = node.Element, Selector = node.Selector, Type = node.Type, Name = node.Name, AutomationId = node.AutomationId, ClassName = node.ClassName, Value = node.Value, FieldValue = node.FieldValue,
+        ToggleState = node.ToggleState, Selected = node.Selected, ExpandState = node.ExpandState, Heading = node.Heading, IsEnabled = node.IsEnabled, IsOffscreen = node.IsOffscreen, IsInvokable = node.IsInvokable,
         X = node.X, Y = node.Y, Width = node.Width, Height = node.Height, Children = children,
     };
     // One element and what lies below it, down to `depth` levels.
@@ -238,19 +272,22 @@ internal static partial class Program
         if (below && copy.Children is null) copy.HasMoreChildren = true;
         return copy;
     }
-    // Without the nodes that are off screen and have nothing on screen below them; `leftOut` counts them.
+    // Without the nodes that are off screen and have nothing on screen below them; `leftOut` counts them,
+    // and each node that stays says how many of them were below it.
     // Pages stay, and one node of each: the caller reads from them whether a page is there and which one.
     private static UiaNode Lean(UiaNode node, ref int leftOut)
     {
         if (node.Children is not { Count: > 0 } children) return node;
         var kept = new List<UiaNode>();
+        var here = 0;
         foreach (var child in children)
         {
             Lean(child, ref leftOut);
-            if (child.IsOffscreen && child.Type != "Document" && child.HasMoreChildren != true && child.Children is not { Count: > 0 }) leftOut++;
+            if (child.IsOffscreen && child.Type != "Document" && child.HasMoreChildren != true && child.Children is not { Count: > 0 }) { leftOut++; here += 1 + (child.OffscreenLeftOut ?? 0); }
             else kept.Add(child);
         }
-        if (kept.Count == 0 && node.Type == "Document") { kept.Add(children[0]); leftOut--; }
+        if (kept.Count == 0 && node.Type == "Document") { kept.Add(children[0]); leftOut--; here -= 1 + (children[0].OffscreenLeftOut ?? 0); }
+        if (here > 0) node.OffscreenLeftOut = here;
         node.Children = kept.Count > 0 ? kept : null;
         return node;
     }
@@ -335,7 +372,7 @@ internal static partial class Program
             var match = Exact(hwnd, pid, args);
             RefuseUnheard(match.Element);
             object? Pattern(int id) => match.Element.GetCurrentPattern(id);
-            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return ("InvokePattern", invoke.Invoke);
+            if (Pattern(10000) is IUIAutomationInvokePattern invoke) return FormsClick(match.Element, pid) is Action posted ? ("PostedClick", posted) : ("InvokePattern", invoke.Invoke);
             if (Pattern(10015) is IUIAutomationTogglePattern toggle) return ("TogglePattern", toggle.Toggle);
             if (Pattern(10010) is IUIAutomationSelectionItemPattern choice) return ("SelectionItemPattern", choice.Select);
             if (Pattern(10005) is IUIAutomationExpandCollapsePattern expand) return ("ExpandCollapsePattern", expand.Expand);
@@ -345,7 +382,38 @@ internal static partial class Program
         try { call(); }
         catch (Exception error) { throw new BridgeException("invoke_failed", $"The application returned 0x{error.HResult:x8} for {pattern}; the effect is unknown."); }
         Write(new { hwnd = hwnd.ToString(), pid, elementId = args[3], pattern, requestedAction = "auto",
-            performedAction = pattern switch { "InvokePattern" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
+            performedAction = pattern switch { "InvokePattern" or "PostedClick" => "invoke", "TogglePattern" => "toggle", "SelectionItemPattern" => "select", _ => "expand" } });
+    }
+
+    // A Windows Forms item answers Invoke only when its own work is done: one that opens a dialog held
+    // the bridge, and every read after it, until the dialog was closed. Its click is posted instead, which
+    // waits for nothing and leaves the pointer alone. Null: not such an item, or its window is covered,
+    // blocked by a dialog, or a classic menu bar (outside the client area, where a posted click does nothing).
+    private static Action? FormsClick(IUIAutomationElement element, uint pid)
+    {
+        const int FrameworkId = 30024, NativeWindowHandle = 30020, BoundingRectangle = 30001, Enabled = 30010;
+        const uint BmClick = 0xF5, MouseMove = 0x200, LeftDown = 0x201, LeftUp = 0x202;
+        if (element.GetCurrentPropertyValue(FrameworkId) is not ("WinForm" or "" or null) || element.GetCurrentPropertyValue(Enabled) is not true) return null;
+        if (element.GetCurrentPropertyValue(BoundingRectangle) is not double[] { Length: 4 } box) return null;
+        var middle = new Point { X = (int)(box[0] + box[2] / 2), Y = (int)(box[1] + box[3] / 2) };
+        nint own = element.GetCurrentPropertyValue(NativeWindowHandle) is int handle ? handle : 0;
+        var target = own != 0 ? own : WindowFromPoint(middle);
+        var name = new char[256];
+        var kind = target == 0 ? "" : new string(name, 0, GetClassName(target, name, name.Length));
+        if (!kind.StartsWith("WindowsForms", StringComparison.Ordinal)) return null;
+        GetWindowThreadProcessId(target, out var owner);
+        if (owner != pid || !IsWindowEnabled(target) || !IsWindowEnabled(GetAncestor(target, 2 /* GA_ROOT */))) return null;
+        void Post(uint message, nint wide, nint place)
+        {
+            if (!PostMessage(target, message, wide, place)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (own != 0 && kind.Contains(".BUTTON.", StringComparison.OrdinalIgnoreCase)) return () => Post(BmClick, 0, 0);
+        // The place stays in this process's pixels: Windows turns posted mouse messages into those of a
+        // program it draws enlarged. Turned here as well, the click hit the menu item above.
+        if (WindowFromPoint(middle) != target || !ScreenToClient(target, ref middle) || !GetClientRect(target, out var inside)) return null;
+        if (middle.X < 0 || middle.Y < 0 || middle.X >= inside.Right || middle.Y >= inside.Bottom) return null;
+        nint at = (middle.Y << 16) | (middle.X & 0xFFFF);
+        return () => { Post(MouseMove, 0, at); Post(LeftDown, 1, at); Post(LeftUp, 0, at); };
     }
 
     // Gives the keyboard focus to one observed text field without the pointer, so a field that another
@@ -662,10 +730,12 @@ internal static partial class Program
         var found = Uia(() => points.Select(point =>
         {
             var element = Automation.ElementFromPointBuildCache(point, request);
-            if (element?.GetCachedPropertyValue(UiaRuntimeId) is not int[] runtimeId) return (object)new { x = point.X, y = point.Y };
+            if (element is null) return (object)new { x = point.X, y = point.Y };
+            // A Windows Forms right-click menu has no runtime id: its type is told, without a key it is nobody's identity.
+            var runtimeId = element.GetCachedPropertyValue(UiaRuntimeId) as int[];
             var type = element.CachedControlType - 50000;
             var name = element.CachedName ?? "";
-            return new { x = point.X, y = point.Y, key = string.Join('.', runtimeId), type = type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown", name = name.Length > 120 ? name[..120] : name };
+            return new { x = point.X, y = point.Y, key = runtimeId is null ? "" : string.Join('.', runtimeId), type = type >= 0 && type < ControlTypes.Length ? ControlTypes[type] : "Unknown", name = name.Length > 120 ? name[..120] : name };
         }).ToList());
         Guard(hwnd, pid);
         WriteUia(new { hwnd = hwnd.ToString(), pid, method = "uia-element-from-point", points = found });

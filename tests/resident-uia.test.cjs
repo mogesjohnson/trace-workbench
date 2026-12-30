@@ -192,7 +192,14 @@ test('escape goes to a window without focus only while a menu of it that the cal
     return { result, keys: f.calls.filter(call => call.provider === 'bridge' && call.verb === 'keys').length, engine: f.seen('winapp').includes('send-keys') };
   };
   for (const key of ['escape', 'Esc']) { const ok = await run({ key }); assert.equal(ok.result.performed, true, String(ok.result.message)); assert.deepEqual([ok.keys, ok.engine], [1, false]); }
-  const cases = { 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
+  // The unfolded list of a Store app: a window of the app's process, owned by the frame of another one.
+  const list = { ...menu, kind: 'window', className: 'Xaml_WindowedPopupClass', pid: 9 }, folded = await run({ seen: [list] });
+  assert.deepEqual([folded.result.performed, folded.keys, folded.engine], [true, 1, false]);
+  // Seen in Clock: Windows says the app's window has the focus, but no control of it does.
+  const nameless = await run({ seen: [list], focus: { hasFocus: true, element: null } }), bare = await run({ seen: [], focus: { hasFocus: true, element: null } });
+  assert.deepEqual([nameless.result.performed, nameless.keys, nameless.engine], [true, 1, false], String(nameless.result.message));
+  assert.deepEqual([bare.result.code, bare.keys, bare.engine], ['focus_not_acquired', 0, false]);
+  const cases = { 'a list not owned': { seen: [{ ...list, relation: 'same-thread-popup' }] }, 'a tip of that class': { seen: [{ ...list, kind: 'tooltip' }] }, 'a list that is gone': { seen: [list], now: [] }, 'never seen': { seen: [], now: [menu] }, 'gone': { now: [] }, 'another menu': { now: [{ ...menu, hwnd: '778' }] }, 'other process': { seen: [{ ...menu, pid: 9 }] },
     'not owned': { seen: [{ ...menu, relation: 'same-thread-popup' }] }, 'a tooltip': { seen: [{ ...menu, kind: 'tooltip' }] }, 'other key': { key: 'enter' }, 'chord': { key: 'ctrl+a' }, 'unreadable': { readFails: true } };
   for (const [name, options] of Object.entries(cases)) {
     const { result, keys, engine } = await run(options);
@@ -372,11 +379,69 @@ test('a row of an open drop-down list may be clicked inside its own popup, anyth
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row), 'clear');
   assert.equal(await run({ type: 'ListItem', name: 'French' }, row), 'target_occluded');
   assert.equal(await run({ type: 'MenuItem', name: 'Greek' }, row), 'target_occluded');
+  const item = { controlType: 'MenuItem', name: 'Page setup' };
+  assert.equal(await run({ type: 'MenuItem', name: 'Page setup' }, item), 'clear', 'an item of an open menu');
+  assert.equal(await run({ type: 'MenuItem', name: 'Exit' }, item), 'target_occluded');
+  assert.equal(await run({ type: 'Button', name: 'Page setup' }, item), 'target_occluded');
+  assert.equal(await run({ type: 'Text', name: 'Page setup' }, item), 'clear', 'WinUI names the label inside the item');
+  assert.equal(await run({ type: 'Text', name: 'Exit' }, item), 'target_occluded');
+  assert.equal(await run({ type: 'Text', name: 'Greek' }, { controlType: 'Button', name: 'Greek' }), 'target_occluded');
   assert.equal(await run({ type: 'List', name: 'English' }, row, point, { controlType: 'List', name: 'English' }), 'clear', 'Firefox names the list');
   assert.equal(await run({ type: 'List', name: 'Other' }, row, point, { controlType: 'List', name: 'English' }), 'target_occluded');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, null), 'target_occluded', 'a click by position');
   assert.equal(await run(null, row), 'target_occluded', 'the bridge cannot tell');
   assert.equal(await run({ type: 'ListItem', name: 'Greek' }, row, [...point, ...point]), 'target_occluded', 'a drag');
+});
+
+test('an item of an open Windows Forms menu may be clicked inside its own drop-down, a hidden one may not', async () => {
+  const window = { id: '1234', pid: 7, processId: 7 }, box = (y, more) => ({ controlType: 'MenuItem', name: 'Open', bounds: { x: 10, y, width: 100, height: 20 }, ...more });
+  const row = box(40), items = [box(20, { name: 'New' }), row], menu = { x: 8, y: 18, width: 104, height: 50 };
+  const run = async ({ type = 'ToolBar', target = row, siblings = items, popup = menu, windowId = '99', pid = 7 } = {}) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+    backend.bridge = async () => ({ method: 'public-win32-hit', points: [{ x: 60, y: 50, clear: false, coveredBy: { related: true, windowId: '99' } }] });
+    backend.served = async () => ({ points: [{ x: 60, y: 50, type, name: 'FileDropDown' }] });
+    backend.relatedWindows = async () => popup ? { available: true, windows: [{ windowId, pid, bounds: popup }] } : { available: false };
+    return backend.assertNoOwnPopup(window, undefined, [{ x: 60, y: 50 }], target, null, siblings).then(id => id, error => error.code);
+  };
+  assert.equal(await run(), '99');
+  assert.equal(await run({ type: 'Menu' }), '99', 'older programs name it a Menu');
+  assert.equal(await run({ type: 'Menu', popup: { ...menu, y: 38, height: 200 } }), 'target_occluded');
+  assert.equal(await run({ siblings: null }), 'target_occluded', 'a menu bar item under another drop-down');
+  assert.equal(await run({ siblings: Object.assign([...items], { rightClick: true }) }), '99', 'a right-click menu, as wide as its popup');
+  assert.equal(await run({ siblings: Object.assign([...items], { rightClick: true }), popup: { ...menu, width: 200 } }), 'target_occluded', 'a narrower column behind a popup');
+  assert.equal(await run({ popup: { ...menu, y: 38, height: 200 } }), 'target_occluded', 'a popup that does not hold the whole menu');
+  assert.equal(await run({ siblings: [box(20, { expandState: 'expanded' }), row] }), 'target_occluded', 'a submenu may lie on top');
+  assert.equal(await run({ target: box(400) }), 'target_occluded', 'the item has moved');
+  assert.equal(await run({ target: { ...row, controlType: 'ListItem' } }), 'target_occluded');
+  assert.equal(await run({ type: 'Pane' }), 'target_occluded');
+  assert.equal(await run({ popup: null }), 'target_occluded', 'the popups cannot be read');
+  assert.equal(await run({ windowId: '98' }), 'target_occluded'); assert.equal(await run({ pid: 8 }), 'target_occluded');
+});
+
+test('a control inside a popup of its own window (a floating toolbar) may be clicked when it is itself on top there', async () => {
+  const window = { id: '1234', pid: 7, processId: 7 }, bar = { x: 0, y: 0, width: 200, height: 40 };
+  const box = { id: 'bold', controlType: 'Button', name: 'Bold', bounds: { x: 10, y: 5, width: 30, height: 30 } };
+  const run = async ({ type = 'Button', name = 'Bold', target = box, twins = [], popup = bar, windowId = '99', pid = 7, related = true, points = [{ x: 25, y: 20 }] } = {}) => {
+    const backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+    backend.bridge = async () => ({ method: 'public-win32-hit', points: points.map(item => ({ ...item, clear: false, coveredBy: { related: true, windowId: '99' } })) });
+    backend.served = async () => type && { points: [{ x: 25, y: 20, type, name }] };
+    backend.relatedWindows = async () => related ? { available: true, windows: [{ windowId, pid, bounds: popup }] } : { available: false };
+    return backend.assertNoOwnPopup(window, undefined, points, target, null, null, [box, ...twins]).then(id => id, error => error.code);
+  };
+  assert.equal(await run(), '99');
+  assert.equal(await run({ twins: [{ ...box }] }), '99', 'Paint lists the same control twice');
+  assert.equal(await run({ twins: [{ ...box, id: 'other', bounds: { x: 100, y: 5, width: 30, height: 30 } }] }), '99', 'a control of that name elsewhere');
+  assert.equal(await run({ name: 'Italic' }), 'target_occluded');
+  assert.equal(await run({ type: 'CheckBox' }), 'target_occluded');
+  assert.equal(await run({ type: 'Text' }), 'target_occluded', 'a label is not the control');
+  assert.equal(await run({ name: '', target: { ...box, name: '' } }), 'target_occluded', 'no name, no proof');
+  assert.equal(await run({ target: { ...box, bounds: { x: 10, y: 5, width: 30, height: 60 } } }), 'target_occluded', 'it sticks out: it lies behind');
+  assert.equal(await run({ twins: [{ ...box, id: 'other' }] }), 'target_occluded', 'two of that name at the point: either could be on top');
+  assert.equal(await run({ target: null }), 'target_occluded', 'a click by position');
+  assert.equal(await run({ type: null }), 'target_occluded', 'the bridge cannot tell');
+  assert.equal(await run({ related: false }), 'target_occluded', 'the popups cannot be read');
+  assert.equal(await run({ windowId: '98' }), 'target_occluded'); assert.equal(await run({ pid: 8 }), 'target_occluded');
+  assert.equal(await run({ points: [{ x: 25, y: 20 }, { x: 26, y: 20 }] }), 'target_occluded', 'a drag');
 });
 
 test('after a click on a link the look waits for that page, also when the browser shows no load', async () => {
@@ -412,4 +477,14 @@ test('a browser window is read deep and filtered by default, with the headings o
     children: [{ selector: 'page', name: 'p', type: 'Document', ...rect, children: [{ selector: 'title', name: 'Title', type: 'Text', heading: true, ...rect }, { selector: 'text', name: 'words', type: 'Text', ...rect }] }] }] }] });
   const got = await backend.inspect(window, undefined, 32, { interactiveOnly: true });
   assert.deepEqual(got.elements.map(e => [e.id, e.heading]), [['root', undefined], ['page', undefined], ['title', true]]);
+});
+
+test('only the field value the bridge vouches for is passed on, never the engine\'s bare value', async () => {
+  const rect = { x: 0, y: 0, width: 100, height: 100 }, backend = new WinappBackend({ run: async () => { throw new Error('No unsupervised calls'); } });
+  backend.served = async () => ({ windows: [{ hwnd: 1234, coordinateSpace: 'physical-screen-pixels', elements: [{ selector: 'root', type: 'Window', className: 'X', ...rect, children: [
+    { selector: 'width', type: 'Edit', name: 'Width', value: '2304', fieldValue: '2304', ...rect }, { selector: 'empty', type: 'Edit', name: 'Empty', fieldValue: '', ...rect },
+    { selector: 'zoom', type: 'ComboBox', name: 'Zoom', fieldValue: '', ...rect }, { selector: 'secret', type: 'Edit', name: 'Password', value: 'hunter2', ...rect }] }] }] });
+  const { elements } = await backend.inspect({ id: '1234', processId: 7, processCreationTime: '1' }, undefined, 32);
+  const held = id => elements.find(element => element.id === id).value;
+  assert.deepEqual([held('width'), held('empty'), held('zoom'), held('secret')], ['2304', '', undefined, undefined]);
 });

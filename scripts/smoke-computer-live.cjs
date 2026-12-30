@@ -14,7 +14,7 @@ const { promisify } = require('node:util');
 const ROOT = path.resolve(__dirname, '..');
 // Every tool src/computer/server.cjs registers, sorted; tests/computer-live.test.cjs keeps them equal.
 const EXPECTED_TOOLS = [
-  'trace_computer_act', 'trace_computer_close_session', 'trace_computer_doctor', 'trace_computer_launch',
+  'trace_computer_act', 'trace_computer_close_session', 'trace_computer_do', 'trace_computer_doctor', 'trace_computer_launch',
   'trace_computer_list_windows', 'trace_computer_observe', 'trace_computer_open_session',
 ];
 const BUILD = path.join(ROOT, '.runtime', 'computer-fixture');

@@ -37,3 +37,11 @@ The source-owned [activity indicator](../native/TraceActivityIndicator/Program.c
 The original [native supervisor](../native/TraceSupervisor/Session.cs) uses public Windows process, Job Object, desktop, hook and DPAPI APIs. The [text-only clipboard helper](../native/TraceClipboard/ClipboardService.cs) uses public clipboard and DPAPI APIs. Both build locally against an empty package feed with verified source/output manifests. Controlled providers and fault injection belong only to private acceptance subprocesses; the public interface retains six tools.
 
 The original [method library](../src/method/README.md) implements effect/step coordination, exact provider routing, checkpoint revalidation, application recipes and artifact identity. Its browser adapter accepts a caller-supplied Playwright Page and uses public Page/Locator APIs; TRACE does not bundle or silently install Playwright or a browser. The local Computer Use comparison informed workflow requirements. No proprietary Claude helper, executable, protocol implementation or skill text is included.
+
+The rules for an app that is already open in [packaged-applications.cjs](../src/method/packaged-applications.cjs) (bring it to the front, leave out cloaked frames, read the ID on a minimized frame, never touch a terminal or Claude) follow `start.rs` and `input.rs` of freefall (MIT). The code is written anew in JavaScript and C#; the list of protected program names is the same.
+
+The choice of a Start menu entry in [start-menu.cjs](../src/computer/start-menu.cjs) (exact name only, two different programs of one name refused, no terminal, Claude or uninstaller, near names only offered) follows `choose` and `near` in `start.rs` of freefall (MIT). The code is written anew in JavaScript and C#.
+
+The typing pace for Notepad in [TraceWindowBridge](../native/TraceWindowBridge/Program.cs) (one character per `SendInput` call, 15 ms apart) follows `keys.rs` of freefall (MIT), which measured that Notepad loses letters of a burst. The code is written anew in C#.
+
+The posted click for Windows Forms items in [TraceWindowBridge](../native/TraceWindowBridge/Uia.cs) (`FormsClick`) follows `win/input.rs` of the same project (MIT): a UI Automation invoke there returns only when the dialog it opens is closed.

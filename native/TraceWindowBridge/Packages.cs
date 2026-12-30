@@ -88,6 +88,31 @@ internal static partial class Program
         }
         finally { CloseHandle(process); }
     }
+    private static string? WindowAumid(nint hwnd)
+    {
+        var storeId = typeof(IWindowPropertyStore).GUID;
+        if (SHGetPropertyStoreForWindow(hwnd, ref storeId, out var store) != 0 || store is null) return null;
+        var value = Marshal.AllocCoTaskMem(24); // PROPVARIANT, 24 bytes on x64
+        try
+        {
+            Marshal.Copy(new byte[24], 0, value, 24);
+            var key = new WindowPropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 /* System.AppUserModel.ID */ };
+            if (store.GetValue(ref key, value) != 0 || Marshal.ReadInt16(value) != 31 /* VT_LPWSTR */) return null;
+            var text = Marshal.PtrToStringUni(Marshal.ReadIntPtr(value, 8));
+            return string.IsNullOrEmpty(text) || text.Length > 130 ? null : text;
+        }
+        finally { PropVariantClear(value); Marshal.FreeCoTaskMem(value); Marshal.ReleaseComObject(store); }
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 4)] private struct WindowPropertyKey { public Guid Format; public uint Id; }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IWindowPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out WindowPropertyKey key);
+        [PreserveSig] int GetValue(ref WindowPropertyKey key, nint value);
+    }
+    [DllImport("shell32.dll")] private static extern int SHGetPropertyStoreForWindow(nint hwnd, ref Guid id, out IWindowPropertyStore? store);
+    [DllImport("ole32.dll")] private static extern int PropVariantClear(nint value);
     private static object PackagedIdentity(nint hwnd, uint pid)
     {
         Guard(hwnd, pid);
@@ -99,8 +124,12 @@ internal static partial class Program
             if (hostedPid != 0 && hostedPid != pid) hosted.Add(new { pid = hostedPid, aumid = ProcessAumid(hostedPid) });
         }
         var aumid = ProcessAumid(pid);
+        // Windows keeps a sleeping Store app's frame as a visible but cloaked window: it is not an open app.
+        var cloaked = DwmGetInt(hwnd, 14 /* DWMWA_CLOAKED */, out var cloak, 4) == 0 && cloak != 0;
+        // A minimized frame hosts no CoreWindow; only the ID on the frame itself still names its app.
+        var frameAumid = hosted.Count == 0 && ClassName(hwnd) == "ApplicationFrameWindow" ? WindowAumid(hwnd) : null;
         Guard(hwnd, pid);
-        return new { hwnd = hwnd.ToInt64().ToString(), pid, aumid, hosted, method = "appmodel-process-aumid" };
+        return new { hwnd = hwnd.ToInt64().ToString(), pid, aumid, hosted, frameAumid, cloaked, method = "appmodel-process-aumid" };
     }
     private static void PackagedIdentities(string[] args)
     {

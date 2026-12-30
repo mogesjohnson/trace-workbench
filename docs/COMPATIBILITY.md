@@ -15,7 +15,7 @@ This is the single source for what TRACE promises: what is covered, what each ve
 | **Experimental** | `trace-phone` and its `phone_*` tools | May change in any release. Tested on one owner phone only |
 | **Upstream** | REA analysis (`rea-agents`) | Governed by its pin and by upstream. TRACE versions are independent of it |
 
-The seven tools are `trace_computer_doctor`, `trace_computer_list_windows`, `trace_computer_launch`, `trace_computer_open_session`, `trace_computer_observe`, `trace_computer_act` and `trace_computer_close_session`.
+The eight tools are `trace_computer_do`, `trace_computer_doctor`, `trace_computer_list_windows`, `trace_computer_launch`, `trace_computer_open_session`, `trace_computer_observe`, `trace_computer_act` and `trace_computer_close_session`.
 
 The Stable tier includes the action forms, units and limits in [Computer Use](COMPUTER_USE.md). Unsupported fields are rejected.
 
@@ -157,7 +157,7 @@ These codes are stable: clients may branch on `error.code` for them, and renamin
 | | `unknown_application` | No registered app has this name | Check the name |
 | | `ambiguous_application` | Several registered EXEs have this name | Use a more exact target |
 | | `application_already_attempted` | The last launch outcome was unknown | List windows. Do not relaunch |
-| | `already_running` | The app already has a window. Nothing was touched | List windows |
+| | `protected_window` | The app is a terminal or Claude and already open. Nothing was touched | Leave it alone |
 | Setup | `engine_unavailable` | The pinned engine could not start | Run setup |
 | | `engine_integrity` | A pinned engine file failed its hash | Run setup |
 | | `bridge_unavailable` | The window bridge is not built | Run setup |

@@ -58,11 +58,12 @@ internal static partial class Program
             if (!OperatingSystem.IsWindows()) throw new BridgeException("unsupported_platform", "Windows is required.");
             if (args.Length == 1 && args[0] == "info")
             {
-                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
+                Write(new { version = 1, runtime = "net10.0-windows", capabilities = new[] { "identities", "identity", "bounds", "activate", "release-left", "click", "wheel", "document", "capture", "related", "hit", "tree", "root", "focus", "invoke", "setfocus", "select", "reveal", "selecttext", "drag", "keys", "apps", "start-menu", "process", "packaged", "packaged-identities", "activate-package", "selftest" } });
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
+            if (args.Length == 1 && args[0] == "selftest") { PointerSelfTest(); DocumentSelfTest(); CaptureSelfTest(); RelatedSelfTest(); ApplicationSelfTest(); StartMenuSelfTest(); PackageSelfTest(); UiaSelfTest(); Write(new { passed = true, inputSent = false }); return 0; }
             if (args.Length == 1 && args[0] == "apps") { InstalledApplications(); return 0; }
+            if (args.Length == 1 && args[0] == "start-menu") { StartMenuApplications(); return 0; }
             if (args.Length > 0 && args[0] == "process") { ReadProcess(args); return 0; }
             if (args.Length > 0 && args[0] == "packaged") { ResolvePackage(args); return 0; }
             if (args.Length is >= 2 and <= 101 && args[0] == "packaged-identities") { PackagedIdentities(args); return 0; }
@@ -296,20 +297,22 @@ internal static partial class Program
         var (button, modifiers) = Gesture(drag && args.Length >= 8 ? args[7] : "left");
         var path = args.Length == 9 ? PathPoints(args[8]) : [];
         var hwnd = new nint(raw);
-        // "in:<HWND>": the popup of an open drop-down list, in the same process, that the clicked row lies in.
+        // "in:<HWND>": the popup of an open drop-down list or menu that the clicked item lies in. It is in the same process, or its owner
+        // chain leads to the target: a Store app's frame belongs to ApplicationFrameHost, its lists to the app itself.
         nint popup = 0;
         if (!drag && args.Length == 8)
         {
             if (!long.TryParse(args[7][3..], out var inside) || inside <= 0) throw new BridgeException("invalid_arguments", "The popup must be a window handle.");
             popup = new nint(inside);
-            if (GetWindowThreadProcessId(popup, out var owner) == 0 || owner != pid) throw new BridgeException("target_occluded", "The open list is gone or not a window of the target. Observe again.");
+            if (GetWindowThreadProcessId(popup, out var owner) == 0 || (owner != pid && !OwnedBy(popup, hwnd))) throw new BridgeException("target_occluded", "The open list is gone or not a window of the target. Observe again.");
         }
         SetProcessDpiAwarenessContext(new nint(-4));
         void Ready()
         {
             GuardEnabled(hwnd, pid);
             if (IsIconic(hwnd) || GetForegroundWindow() != hwnd) throw new BridgeException("foreground_not_target", "Pointer target must be foreground and restored.");
-            if (!GetWindowRect(hwnd, out var rect) || x < rect.Left || x >= rect.Right || y < rect.Top || y >= rect.Bottom)
+            // An item of an open menu may lie beyond the window's edge; its own popup bounds it then.
+            if (!GetWindowRect(popup == 0 ? hwnd : popup, out var rect) || x < rect.Left || x >= rect.Right || y < rect.Top || y >= rect.Bottom)
                 throw new BridgeException("invalid_coordinates", "Pointer must remain inside the exact target window.");
             if (drag && (toX < rect.Left || toX >= rect.Right || toY < rect.Top || toY >= rect.Bottom))
                 throw new BridgeException("invalid_coordinates", "Drag must end inside the exact target window.");
@@ -407,14 +410,29 @@ internal static partial class Program
     private static BridgeException KeysNotServed(string reason) => new("input_not_served", reason);
 
     // The same events as the pinned engine: layout keys where the layout has them, else Unicode packets.
-    private static void AppendChar(List<Input> events, char value, nint layout)
+    // Caps Lock swaps the letters of layout keys. It is the person's key and stays as it is: the Shift that
+    // gives the wanted character under Caps Lock is used, and a Unicode packet where neither gives it.
+    private static void AppendChar(List<Input> events, char value, nint layout, bool capsLock = false)
     {
         var scan = VkKeyScanEx(value, layout);
         int vk = scan & 0xFF, shift = scan >> 8 & 0xFF;
+        if (capsLock && value >= ' ' && scan != -1 && vk != 0xFF && (shift & 6) == 0 && !Gives(value, vk, shift, layout))
+        {
+            if (Gives(value, vk, shift ^ 1, layout)) shift ^= 1; else scan = -1;
+        }
         if (scan == -1 || vk == 0xFF || (shift & 6) != 0) { events.Add(KeyInput(0, value, 4)); events.Add(KeyInput(0, value, 6)); return; }
         if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 0));
         events.Add(KeyInput(vk, 0, 0)); events.Add(KeyInput(vk, 0, 2));
         if ((shift & 1) != 0) events.Add(KeyInput(0x10, 0, 2));
+    }
+
+    // The character of a key while Caps Lock is on; flag 4 leaves the keyboard state of Windows alone.
+    private static bool Gives(char value, int vk, int shift, nint layout)
+    {
+        var state = new byte[256];
+        state[0x14] = 1; if ((shift & 1) != 0) state[0x10] = 0x80;
+        var text = new char[8];
+        return ToUnicodeEx((uint)vk, 0, state, text, text.Length, 4, layout) == 1 && text[0] == value;
     }
 
     // Alt chords and modified Escape stay with the engine, which owns the refusal of system combinations.
@@ -439,6 +457,30 @@ internal static partial class Program
         return events;
     }
 
+    // Notepad's text control loses letters of a burst although SendInput accepts them all; one character
+    // per call, 15 ms apart, arrives whole (the finding and the pace are Freefall's, MIT, public #939).
+    // A text too long for the time limit of one call keeps the bursts; the text check after input tells a loss.
+    private const int PacedText = 800;
+    private static bool DropsBursts(nint hwnd)
+    {
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, out _), ref gui) && gui.Focus != 0 && ClassName(gui.Focus) == "RichEditD2DPT";
+    }
+    private static List<string> TextChunks(string text, bool paced)
+    {
+        text = text.Replace("\r\n", "\r").Replace('\n', '\r');
+        var size = paced && text.Length <= PacedText ? 1 : 16;
+        var chunks = new List<string>();
+        for (var at = 0; at < text.Length;)
+        {
+            var length = Math.Min(size, text.Length - at);
+            // Both halves of a character outside the basic plane go in one call.
+            if (at + length < text.Length && char.IsSurrogatePair(text[at + length - 1], text[at + length])) length += 1;
+            chunks.Add(text.Substring(at, length)); at += length;
+        }
+        return chunks;
+    }
+
     private static void TypeKeys(string[] args)
     {
         if (args.Length != 5 || !long.TryParse(args[1], out var raw) || raw <= 0 || !uint.TryParse(args[2], out var pid) || pid == 0
@@ -447,12 +489,13 @@ internal static partial class Program
         var hwnd = new nint(raw);
         GuardEnabled(hwnd, pid);
         var layout = GetKeyboardLayout(GetWindowThreadProcessId(hwnd, out _));
+        var capsLock = (GetKeyState(0x14) & 1) != 0;
         var batches = new List<List<Input>>();
         if (args[3] == "chord") batches.Add(ChordEvents(args[4], layout));
-        else foreach (var chunk in args[4].Replace("\r\n", "\r").Replace('\n', '\r').Chunk(16))
+        else foreach (var chunk in TextChunks(args[4], DropsBursts(hwnd)))
         {
             var events = new List<Input>();
-            foreach (var value in chunk) AppendChar(events, value, layout);
+            foreach (var value in chunk) AppendChar(events, value, layout, capsLock);
             batches.Add(events);
         }
         // Nothing has been sent yet, so the engine may still apply its own foreground rules.
@@ -462,7 +505,8 @@ internal static partial class Program
         {
             if (sent > 0)
             {
-                Thread.Sleep(15);
+                TimeBeginPeriod(1);
+                try { Thread.Sleep(15); } finally { TimeEndPeriod(1); }
                 if (GetForegroundWindow() is var front && front != hwnd)
                 {
                     GetWindowThreadProcessId(front, out var frontPid);
@@ -487,6 +531,14 @@ internal static partial class Program
             try { ChordEvents(refused, 0); } catch (BridgeException error) { rejected = error.Code == "input_not_served"; }
             Require(rejected);
         }
+        Require(TextChunks("a\r\nb\ud83d\ude00c", true).SequenceEqual(["a", "\r", "b", "\ud83d\ude00", "c"]));
+        Require(TextChunks(new string('a', 33), false).Select(chunk => chunk.Length).SequenceEqual([16, 16, 1]) && TextChunks(new string('a', PacedText + 1), true)[0].Length == 16);
+        // Under Caps Lock a letter gets the other Shift, a digit and a line end stay as they are.
+        var layout = GetKeyboardLayout(0);
+        int[] Typed(char value, bool capsLock) { var events = new List<Input>(); AppendChar(events, value, layout, capsLock); return events.Select(e => (e.Mouse.X & 0xFFFF) | e.Mouse.Y << 16).ToArray(); }
+        if (VkKeyScanEx('a', layout) == 0x41 && VkKeyScanEx('A', layout) == 0x141 && Gives('A', 0x41, 0, layout))
+            Require(Typed('a', true).SequenceEqual(Typed('A', false)) && Typed('A', true).SequenceEqual(Typed('a', false)));
+        Require(Typed('\r', true).SequenceEqual(Typed('\r', false)) && Typed(' ', true).SequenceEqual(Typed(' ', false)));
         var unicode = new List<Input>(); AppendChar(unicode, '\u6f22', 0);
         Require(unicode.Count == 2 && unicode[0].Mouse.X == 0x6f22 << 16 && unicode[0].Mouse.Y == 4 && unicode[1].Mouse.Y == 6);
     }
@@ -588,7 +640,12 @@ internal static partial class Program
     [DllImport("user32.dll")] private static extern nint GetWindowDpiAwarenessContext(nint hwnd);
     [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(nint context);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int ToUnicodeEx(uint key, uint scan, byte[] state, [Out] char[] text, int size, uint flags, nint layout);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PostMessage(nint hwnd, uint message, nint wide, nint place);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ScreenToClient(nint hwnd, ref Point point);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetClientRect(nint hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetCursorPos(out Point point);

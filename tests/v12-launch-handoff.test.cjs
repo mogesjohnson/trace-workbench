@@ -28,8 +28,8 @@ async function fixture(t, scenario) {
     async currentVisualWindow(value) { return value; }
   };
   const lease = { signal: new AbortController().signal, async acquire() {}, async assert() {}, async release() { state.releases++; } };
-  const catalog = createInstalledApplications({ backend, lease, verify: async () => {}, timeoutMs: 1500, spawnImpl: () => {
-    state.started = true; const child = new EventEmitter(); child.pid = 400; child.unref = () => {};
+  const catalog = createInstalledApplications({ backend, lease, verify: async () => {}, timeoutMs: 1500, spawnImpl: (_file, _args, options) => {
+    state.started = true; state.options = options; const child = new EventEmitter(); child.pid = 400; child.unref = () => {};
     queueMicrotask(() => { child.emit('spawn'); if (scenario !== 'unreadable-alive' && scenario !== 'alive') setTimeout(() => child.emit('exit', 0), 5); });
     return child;
   } });
@@ -58,4 +58,11 @@ test(`launch stays unknown when the handoff cannot be proven (${scenario})`, asy
   assert.equal(result.code, code);
   assert.equal(state.releases, 1);
   await assert.rejects(catalog.launch(app.appId), { code: 'application_already_attempted' });
+});
+
+test('a launched program is started detached, so it stays open when TRACE ends', async t => {
+  const { catalog, app, state } = await fixture(t, 'exited');
+  await catalog.launch(app.appId);
+  assert.equal(state.options.detached, true);
+  assert.equal(state.options.shell, false);
 });

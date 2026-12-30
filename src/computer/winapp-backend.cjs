@@ -41,12 +41,16 @@ function elementItem(element) {
   if (typeof element.automationId === 'string' && element.automationId) item.automationId = element.automationId;
   if (typeof element.className === 'string' && element.className) item.className = element.className;
   if (element.heading === true) item.heading = true;
+  // Only the bridge gives this, and never for a password field; the engine's own `value` does not say what it came from.
+  // Only an empty text field says something; an empty drop-down list keeps its choice in its rows.
+  if (typeof element.fieldValue === 'string' && (element.fieldValue || element.type === 'Edit')) item.value = element.fieldValue;
   const secondaryActions = [];
   if (element.expandState === 'collapsed') secondaryActions.push('expand');
   if (element.expandState === 'expanded') secondaryActions.push('collapse');
   if (['on', 'off', 'indeterminate'].includes(element.toggleState)) secondaryActions.push('toggle');
   if (['on', 'off', 'indeterminate'].includes(element.toggleState)) item.toggleState = element.toggleState;
   if (['expanded', 'collapsed'].includes(element.expandState)) item.expandState = element.expandState;
+  if (element.selected === true) item.selected = true;
   item.secondaryActions = item.enabled ? secondaryActions : [];
   if ([element.x, element.y, element.width, element.height].every(Number.isFinite) && element.width > 0 && element.height > 0) item.bounds = bounds(element);
   return item;
@@ -55,7 +59,7 @@ function duplicateGroup(element, keptParent) {
   return element.type === 'Group' && keptParent?.type === 'Group' && typeof element.name === 'string' && element.name !== ''
     && element.name === keptParent.name && ['expanded', 'collapsed'].includes(element.expandState) && element.expandState === keptParent.expandState;
 }
-const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
+const BRIDGE_SOURCES = ['native/TraceWindowBridge/Program.cs', 'native/TraceWindowBridge/StartMenu.cs', 'native/TraceWindowBridge/TraceWindowBridge.csproj', 'native/TraceWindowBridge/Capture.cs', 'native/TraceWindowBridge/Uia.cs', 'native/TraceWindowBridge/Related.cs', 'native/TraceWindowBridge/Applications.cs', 'native/TraceWindowBridge/Packages.cs'];
 
 // Bridge answers given before any effect, for which the pinned engine is asked instead.
 const SAFE_READS = new Set(['tree', 'root', 'focus']);
@@ -128,6 +132,19 @@ const HOVER_REST_MS = 1200, HOVER_POLL_MS = 50;
 const FOCUS_WAIT_MS = 300, FOCUS_POLL_MS = 15;
 const RELATED_RELATIONS = new Set(['owned', 'thread-menu', 'same-thread-popup']);
 const RELATED_KINDS = new Set(['menu', 'tooltip', 'window', 'other']);
+// Whether an item lies wholly inside a popup.
+const insideOf = (popup, { bounds: b }) => Boolean(popup && b) && b.x >= popup.x && b.y >= popup.y
+  && b.x + b.width <= popup.x + popup.width && b.y + b.height <= popup.y + popup.height;
+// The items of the expanded menu item this one is listed under. Windows Forms lists it a second time under the window.
+function menuSiblings(elements, id) {
+  const parents = new Set(elements.filter(item => item.controlType === 'MenuItem' && item.expandState === 'expanded').map(item => item.treeNodeId));
+  const parent = elements.find(item => item.id === id && item.parentNodeId !== undefined && parents.has(item.parentNodeId))?.parentNodeId;
+  if (parent !== undefined) return elements.filter(item => item.parentNodeId === parent && item.controlType === 'MenuItem');
+  // A right-click menu has no such parent: its items are the rows with this one's left edge and width. See inDropDown.
+  const own = elements.find(item => item.id === id && item.bounds);
+  const column = own ? elements.filter(item => item.controlType === 'MenuItem' && item.parentNodeId === own.parentNodeId && item.offscreen !== true && item.bounds?.x === own.bounds.x && item.bounds.width === own.bounds.width) : [];
+  return column.length > 1 ? Object.assign(column, { rightClick: true }) : null;
+}
 function normalizeRelated(native, imagePrefix) {
   const invalid = () => fail('invalid_native_response', 'Invalid related-window response.');
   const text = (value, nullable = false) => (nullable && value === null) || (typeof value === 'string' && value.length <= 256) ? value : invalid();
@@ -429,7 +446,7 @@ class WinappBackend {
   async bridge(verb, window, signal, parameters = []) {
     const pointer = ['click', 'wheel', 'drag', 'keys'].includes(verb);
     if (pointer && !this.supervisor?.ready) fail('supervision_required', 'New pointer input requires a ready native owner.', { outcome: 'not_dispatched' });
-    const standalone = ['info', 'apps', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
+    const standalone = ['info', 'apps', 'start-menu', 'process', 'packaged', 'packaged-identities', 'activate-package'].includes(verb);
     const args = standalone ? [verb, ...parameters] : [verb, id(window.id), String(window.pid), ...parameters];
     const mutating = verb === 'activate' || verb === 'invoke' || Object.hasOwn(ELEMENT_VERBS, verb) || verb === 'value' || pointer;
     if (this.supervisor && mutating && !this.supervisor.ready) fail('session_stopped', 'A ready native session is required before activation.', { outcome: 'not_dispatched' });
@@ -464,11 +481,13 @@ class WinappBackend {
     try { return normalizeRelated(await this.bridge('related', window, signal, imagePrefix === undefined ? [] : [imagePrefix]), imagePrefix); }
     catch (error) { if (signal?.aborted) throw error; return { available: false, code: error?.code || 'related_unavailable' }; }
   }
-  // Whether this action is Escape for a menu of this window that the observation listed and that is
-  // still open: same popup window, same process, owned by the target. A failed read says no.
+  // Whether this action is Escape for a menu or an unfolded list of this window that the observation listed and that is
+  // still open: same popup window, owned by the target. A menu is in the same process; the list of a Store app
+  // (Xaml_WindowedPopupClass) is in the app's own, its frame in ApplicationFrameHost. A failed read says no.
   async closesSeenMenu(window, signal, observation, action) {
     if (action.type !== 'press_key' || !['escape', 'esc'].includes(normalizeKey(action.key).toLowerCase())) return false;
-    const menus = state => state?.available === true ? state.windows.filter(item => item.kind === 'menu' && item.relation === 'owned' && item.pid === window.pid) : [];
+    const menus = state => state?.available === true ? state.windows.filter(item => item.relation === 'owned' && ((item.kind === 'menu' && item.pid === window.pid)
+      || (item.className === 'Xaml_WindowedPopupClass' && item.kind !== 'tooltip'))) : [];
     const seen = new Set(menus(observation.relatedWindows).map(item => item.windowId));
     return seen.size > 0 && menus(await this.relatedWindows(window, signal)).some(item => seen.has(item.windowId));
   }
@@ -489,21 +508,50 @@ class WinappBackend {
   }
   // Refuses before dispatch when one of the window's own popups (owner chain or UI thread) covers a
   // point. Other applications' windows are left to activation, as before; a malformed reply refuses.
-  // A row of an open drop-down list lies in such a popup itself: it may be clicked when what is on top at
-  // the point is that very row, or (Firefox) the list the row is in.
-  async assertNoOwnPopup(window, signal, points, row = null, list = null) {
+  // A row of an open drop-down list or an item of an open menu lies in such a popup itself: it may be clicked when what is on top at
+  // the point is that very row, or (Firefox) the list the row is in, or (WinUI) the row's own label: a Text with the very same name.
+  // Windows Forms names only the drop-down itself, a ToolBar (older programs: a Menu): see inDropDown.
+  // Any other control may lie in such a popup too (the floating Text toolbar of Paint): see inOwnPopup.
+  async assertNoOwnPopup(window, signal, points, row = null, list = null, siblings = null, elements = []) {
     const result = await this.bridge('hit', window, signal, points.flatMap(item => [String(item.x), String(item.y)]));
     if (result.method !== 'public-win32-hit' || !Array.isArray(result.points) || result.points.length !== points.length
       || result.points.some((item, index) => !object(item) || item.x !== points[index].x || item.y !== points[index].y || typeof item.clear !== 'boolean'
         || (!item.clear && (!object(item.coveredBy) || typeof item.coveredBy.related !== 'boolean'))))
       fail('invalid_native_response', 'Invalid occlusion check response.', { outcome: 'not_dispatched' });
     const covered = result.points.find(item => !item.clear && item.coveredBy.related);
-    if (covered && row?.controlType === 'ListItem' && row.name && points.length === 1) {
+    if (covered && ['ListItem', 'MenuItem'].includes(row?.controlType) && row.name && points.length === 1) {
       const top = (await this.served('at', window, signal, [String(covered.x), String(covered.y)]))?.points?.[0];
-      if (top?.x === covered.x && top.y === covered.y && [row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))) return covered.coveredBy.windowId;
+      if (top?.x === covered.x && top.y === covered.y && ([row, list].some(item => item && top.type === item.controlType && top.name === item.name.slice(0, 120))
+        || (top.type === 'Text' && top.name === row.name.slice(0, 120))
+        || (['ToolBar', 'Menu'].includes(top.type) && await this.inDropDown(window, signal, covered.coveredBy.windowId, row, siblings)))) return covered.coveredBy.windowId;
     }
+    else if (covered && row?.name && points.length === 1 && await this.inOwnPopup(window, signal, covered, row, elements)) return covered.coveredBy.windowId;
     if (covered) fail('target_occluded', 'A menu, tooltip or popup of this window covers the point. Close it (for example with escape) or choose its item with the keyboard, then observe again.',
       { outcome: 'not_dispatched', coveredBy: { windowId: covered.coveredBy.windowId, className: covered.coveredBy.className } });
+  }
+  // Whether the covering popup holds this control itself: what is on top at the point has its type and name, it lies wholly
+  // inside the popup, and no other control seen (`elements`) with that type and name lies at the point, which could be the one on top.
+  async inOwnPopup(window, signal, { x, y, coveredBy }, row, elements) {
+    const same = item => item.controlType === row.controlType && item.name === row.name;
+    const holds = b => b && x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height;
+    if (elements.some(item => item.id !== row.id && same(item) && holds(item.bounds))) return false;
+    const top = (await this.served('at', window, signal, [String(x), String(y)]))?.points?.[0];
+    if (top?.x !== x || top.y !== y || top.type !== row.controlType || top.name !== row.name.slice(0, 120)) return false;
+    return insideOf(await this.popupBounds(window, signal, coveredBy.windowId), row);
+  }
+  async popupBounds(window, signal, windowId) {
+    const related = await this.relatedWindows(window, signal);
+    return related.available === true ? related.windows.find(item => item.windowId === windowId && item.pid === window.pid)?.bounds : null;
+  }
+  // Whether the covering popup is the Windows Forms drop-down that holds this item: the item is listed under an expanded
+  // menu item (`siblings`: all items there), and every one of them lies inside the popup. An open submenu among them
+  // could be the popup on top instead, so that is a no.
+  async inDropDown(window, signal, windowId, row, siblings) {
+    if (row.controlType !== 'MenuItem' || !siblings?.length || siblings.some(item => item.expandState === 'expanded')) return false;
+    const popup = await this.popupBounds(window, signal, windowId);
+    // Without a parent the width must fit too (153 of 155 px seen): a menu bar entry behind a popup is far narrower.
+    if (popup && siblings.rightClick && row.bounds.width < popup.width * 0.9) return false;
+    return [row, ...siblings].every(item => insideOf(popup, item));
   }
   // The identity of the control UI Automation finds on top at each screen point, null where there is none.
   // Null as a whole when the bridge cannot tell; the caller then judges from the tree.
@@ -714,6 +762,8 @@ class WinappBackend {
     const root = (windowEntry ?? entry).elements[0];
     const flat = [], hierarchy = [], active = new WeakSet();
     let visited = 0, kept = 0, offscreenOmitted = entry.leftOut ?? 0, filteredOut = 0, truncated = false;
+    // Under which listed node the offscreen ones hang, those included that the bridge left out itself.
+    const offscreenUnder = {}, under = (nodeId, count) => { if (Number.isInteger(count) && count > 0) offscreenUnder[nodeId] = (offscreenUnder[nodeId] ?? 0) + count; };
     // The top node of a walk (window root or scope root) is always kept.
     const starts = entry.elements, tops = new Set(scoped ? starts : [starts[0]]);
     const inside = (element, within) => within === 'skip' || within === 'item' ? within
@@ -731,7 +781,8 @@ class WinappBackend {
       const offscreen = !includeOffscreen && (element.isOffscreen === true || behind > 0 || away.has(element)), hides = offscreen && away.has(element);
       const duplicate = interactiveOnly && !offscreen && duplicateGroup(element, keptParent);
       if ((offscreen || (interactiveOnly && (duplicate || !interactiveNode(element, within)))) && !tops.has(element)) {
-        if (offscreen) offscreenOmitted++; else filteredOut++;
+        if (offscreen) { offscreenOmitted++; under(parentNodeId, 1); } else filteredOut++;
+        under(parentNodeId, element.offscreenLeftOut);
         const below = interactiveOnly && (within === 'skip' || element.type === 'ScrollBar') ? 'skip' : duplicate ? 'header' : within;
         if (hides) behind++;
         for (const child of element.children || []) visit(child, parentNodeId, nestingDepth + 1, below, keptParent);
@@ -740,6 +791,7 @@ class WinappBackend {
         return;
       }
       const nodeId = `n${kept++}`;
+      under(nodeId, element.offscreenLeftOut);
       const more = element.hasMoreChildren === true;
       if (more) truncated = true;
       if (!element.selector) {
@@ -754,6 +806,7 @@ class WinappBackend {
     for (const element of starts) visit(element);
     return { bounds: bounds(root), rootSelector: selector(root.selector), rootClassName: typeof root.className === 'string' ? root.className : '', elements: flat, hierarchy,
       coordinateSpace: entry.coordinateSpace, depth, truncated, includeOffscreen, offscreenOmitted, nodeCount: kept,
+      ...(!interactiveOnly && Object.keys(offscreenUnder).length && Object.keys(offscreenUnder).length <= 16 ? { offscreenUnder } : {}),
       ...(pageLoading(entry) || entry.due ? { pageLoading: true } : {}), ...(scoped ? { rootElementId } : {}), ...(interactiveOnly ? { interactiveOnly: true, filteredOut } : {}) };
   }
   // The focused control itself, as a tree read would list it, or null when the bridge cannot tell.
@@ -1079,6 +1132,8 @@ class WinappBackend {
       // Its place and state are the current ones: the click goes to where the control is now.
       state.elements = known.elements.map(item => item === old[0] ? { ...item, ...now } : item);
     }
+    // What the fields held then may have been typed over since.
+    state.elements = state.elements?.map(({ value, ...item }) => item);
     return { ...state, bounds: bounds(root.bounds), elementsReused: true };
   }
   // Any rejection before the requested primary mutation begins is provably not dispatched. Once it
@@ -1240,7 +1295,8 @@ class WinappBackend {
       const named = elements => action.type === 'click' && action.elementId !== undefined ? elements?.find(element => element.id === action.elementId) : null;
       // The fresh read may hold this one control only; the list around it is in the look it came from.
       const row = named(fresh.elements), seenRow = named(observation.elements);
-      const popup = await this.assertNoOwnPopup(window, signal, hitPoints, row, seenRow && observation.elements.find(element => element.treeNodeId === seenRow.parentNodeId && element.controlType === 'List'));
+      const popup = await this.assertNoOwnPopup(window, signal, hitPoints, row, seenRow && observation.elements.find(element => element.treeNodeId === seenRow.parentNodeId && element.controlType === 'List'),
+        row?.controlType === 'MenuItem' ? menuSiblings(observation.elements, row.id) : null, observation.elements);
       if (popup && pointerArgs) pointerArgs.push(`in:${popup}`);
     }
     // Typed text is checked against the focused control's text (D1: SendInput reported success while
@@ -1260,9 +1316,9 @@ class WinappBackend {
         const whole = await this.inspect(window, signal, observation.depth ?? 8, { includeOffscreen: observation.includeOffscreen === true, interactiveOnly: observation.interactiveOnly === true });
         focused = await this.focused(window, signal, whole.elements, whole);
       }
-      // An open WinUI menu holds the focus in its own popup window, so the target has none. Escape is
+      // An open WinUI menu holds the focus in its own popup window, so the target has none, or none on a control (Store apps). Escape is
       // the key that closes it, and it is sent only while a menu the caller has seen is still there.
-      menuEscape = !focused.hasFocus && await this.closesSeenMenu(window, signal, observation, action);
+      menuEscape = !focused.elementId && await this.closesSeenMenu(window, signal, observation, action);
       if (!focused.hasFocus && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be verified inside the exact selected window.');
       if (observation.focused?.hasFocus && observation.focused.elementId !== focused.elementId) fail('focus_changed', 'Focused control changed since observation. Observe again.');
       if (!focused.elementId && !menuEscape) fail('focus_not_acquired', 'Keyboard focus could not be bound to an observed control inside the exact selected window.');
