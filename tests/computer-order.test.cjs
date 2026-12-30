@@ -113,6 +113,43 @@ test('read gives the chosen entry of a closed drop-down list', async () => {
   assert.deepEqual(await read([{ ...list, expandState: 'expanded' }, row('r', '150%')]), [{ name: 'Scale', controlType: 'ComboBox' }]);
 });
 
+test('read * names the rows of an unfolded drop-down list', async () => {
+  const at = (x, y, width = 100, height = 20) => ({ bounds: { x, y, width, height } });
+  const root = item('w', 'Setup', 'Window', { treeNodeId: 'n0' }), box = item('c', 'Font', 'ComboBox', { treeNodeId: 'n1', parentNodeId: 'n0', expandState: 'expanded', ...at(10, 10) });
+  const frame = item('l', 'Font', 'List', { treeNodeId: 'n2', parentNodeId: 'n1', ...at(10, 30, 100, 200) }), row = (i, more = {}) => item(`r${i}`, `Row ${i}`, 'ListItem', { treeNodeId: `r${i}`, parentNodeId: 'n2', ...at(10, 30 + i * 20), ...more });
+  const read = async (elements, accessibility = {}, relatedWindows) => {
+    const c = fake({ screens: [elements], relatedWindows }), look = c.observe;
+    c.observe = async request => ({ ...await look(request), accessibility: { truncated: false, ...accessibility } });
+    return (await run(c, [{ read: '*' }])).steps[0];
+  };
+  const names = [{ name: 'Row 0' }, { name: 'Row 1', selected: true }], two = [row(0), row(1, { selected: true })];
+  const whole = await read([root, box, frame, ...two]);
+  assert.deepEqual(whole.list, { name: 'Font', items: names });
+  assert.equal(whole.complete, true);
+  // A list without a name is only in the hierarchy; a box or a row listed twice counts once.
+  assert.deepEqual((await read([root, box, ...two], { hierarchy: [{ nodeId: 'n2', parentNodeId: 'n1', controlType: 'List' }] })).list.items, names);
+  assert.deepEqual((await read([root, box, { ...box, treeNodeId: 'n9' }, frame, ...two, { ...two[0], id: 'again' }])).list.items, names);
+  // Rows out of sight, wherever the count comes from, and more rows than an answer holds.
+  const part = { name: 'Font', items: names, more: true };
+  for (const [elements, more] of [[two, { offscreenOmitted: 40, offscreenUnder: { n2: 40 } }], [two, { offscreenOmitted: 40 }], [[...two, row(2, { offscreen: true })], {}], [[...two, row(2, { name: '' })], {}]]) {
+    const answer = await read([root, box, frame, ...elements], more);
+    assert.deepEqual(answer.list, part); assert.equal(answer.complete, undefined);
+  }
+  assert.deepEqual((await read([root, box, { ...frame, hasMoreChildren: true }, ...two])).list, part);
+  assert.equal((await read([root, box, frame, ...two], { offscreenOmitted: 3, offscreenUnder: { n0: 3 } })).list.more, undefined);
+  const long = await read([root, box, frame, ...Array.from({ length: 31 }, (_, i) => row(i))]);
+  assert.equal(long.list.items.length, 30); assert.equal(long.list.more, true); assert.equal(long.complete, undefined);
+  // A Store app hangs the list elsewhere in its tree, inside a popup window.
+  const popup = { available: true, windows: [{ kind: 'other', className: 'Xaml_WindowedPopupClass', ...at(0, 25, 200, 300) }] }, away = { ...frame, parentNodeId: 'n0' };
+  assert.deepEqual((await read([root, box, away, ...two], {}, popup)).list, { name: 'Font', items: names });
+  assert.equal((await read([root, box, away, ...two])).list, undefined);
+  assert.equal((await read([root, box, away, ...two, row(5, { parentNodeId: 'n0' })], {}, popup)).list, undefined);
+  // Folded, two unfolded, or no rows: nothing is claimed.
+  assert.equal((await read([root, { ...box, expandState: 'collapsed' }, frame, ...two])).list, undefined);
+  assert.equal((await read([root, box, { ...box, id: 'd', treeNodeId: 'n8', ...at(300, 10) }, frame, ...two])).list, undefined);
+  assert.equal((await read([root, box])).list, undefined);
+});
+
 test('read * says complete only when nothing is left out', async () => {
   const root = item('w', 'Setup', 'Window', { treeNodeId: 'n0' }), bar = item('tb', '', 'TitleBar', { treeNodeId: 'n1', parentNodeId: 'n0' });
   const plainOne = [root, bar, item('x', 'Close', 'Button', { parentNodeId: 'n1' }), item('t', 'Orientation', 'Text', { parentNodeId: 'n0' }), item('c', 'Cancel', 'Button', { parentNodeId: 'n0' })];

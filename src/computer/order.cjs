@@ -58,10 +58,10 @@ function shownControls(elements) {
   return listed.length ? { controls: listed.map(item => item.value === undefined ? item : { ...item, value: item.value.length > 200 ? `${item.value.slice(0, 200)}…` : item.value }) } : {};
 }
 // True only when everything Windows reports in the window has a name and is in the answer, so a further look would show no more.
-function allShown(elements, { truncated, offscreenOmitted } = {}) {
+function allShown(elements, { truncated, offscreenOmitted } = {}, rows = new Set()) {
   const list = elements ?? [], byNode = new Map(list.filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item])), parents = new Set(list.map(item => item.parentNodeId));
   const framed = item => { for (let at = item, turn = 0; at && turn < 50; at = byNode.get(at.parentNodeId), turn += 1) if (at.controlType === 'TitleBar') return true; return false; };
-  const inside = list.filter(item => visible(item) && !framed(item) && !(item.treeNodeId !== undefined && parents.has(item.treeNodeId) && !USABLE.has(item.controlType)));
+  const inside = list.filter(item => visible(item) && !rows.has(item) && !framed(item) && !(item.treeNodeId !== undefined && parents.has(item.treeNodeId) && !USABLE.has(item.controlType)));
   return truncated === false && !offscreenOmitted && !list.some(item => item.offscreen === true && !framed(item)) && inside.length > 0 && !shownText(list).cut && inside.filter(item => item.controlType !== 'Text').length <= ORDER_LIMITS.controls && inside.every(item => item.name?.trim() && !(item.value?.length > 200) && (item.controlType === 'Text' || item.controlType === 'Button' || STATEFUL.has(item.controlType)));
 }
 // A WinUI dialog is no window of its own: it is a named Popup with buttons in the program's window. While one is
@@ -138,6 +138,32 @@ function openMenu(elements, related) {
   const under = longest(below), over = longest(above), column = deeper?.column ?? (under.length ? under : over.length > 1 ? over : []);
   if (!column.length) return undefined;
   return { name: (deeper?.path ?? open).map(item => item.name).join(' > ').slice(0, 200), items: listed(column) };
+}
+// The unfolded drop-down list: its rows hang under the one expanded box, or (Store apps) in a popup window of its own.
+// Two unfolded boxes, or rows of two lists in the popup: nothing is claimed. more: some rows are out of sight or not named here.
+function openList(elements, related, { offscreenOmitted = 0, offscreenUnder, hierarchy = [] } = {}) {
+  const all = elements ?? [], boxes = all.filter(item => item.controlType === 'ComboBox' && item.expandState === 'expanded' && visible(item));
+  if (once(boxes).length !== 1) return undefined;
+  const byNode = new Map([...all, ...hierarchy.map(node => ({ ...node, treeNodeId: node.nodeId }))].filter(item => item.treeNodeId !== undefined).map(item => [item.treeNodeId, item]));
+  const above = item => { const way = []; for (let at = byNode.get(item?.parentNodeId); at && way.length < 50; at = byNode.get(at.parentNodeId)) way.push(at); return way; };
+  const rows = all.filter(item => item.controlType === 'ListItem');
+  let own = rows.filter(row => above(row).some(at => boxes.includes(at))), roots = boxes;
+  if (!own.some(visible)) {
+    const popups = related?.available ? related.windows.filter(item => item.kind !== 'menu' && item.kind !== 'tooltip' && item.bounds).map(item => item.bounds) : [];
+    const inside = ({ bounds: b }) => b && popups.some(at => b.x >= at.x && b.y >= at.y && b.x + b.width <= at.x + at.width && b.y + b.height <= at.y + at.height);
+    const lists = new Set(rows.filter(row => visible(row) && inside(row)).map(row => row.parentNodeId));
+    if (lists.size !== 1 || !byNode.has([...lists][0])) return undefined;
+    own = rows.filter(row => lists.has(row.parentNodeId)); roots = [byNode.get([...lists][0])];
+  }
+  const seen = own.filter(visible), named = once(seen.filter(row => row.name?.trim()))
+    .filter((row, at, list) => list.findIndex(other => other.name === row.name && other.bounds && JSON.stringify(other.bounds) === JSON.stringify(row.bounds)) === at || !row.bounds);
+  if (!named.length) return undefined;
+  const under = id => roots.includes(byNode.get(id)) || above(byNode.get(id)).some(at => roots.includes(at));
+  const hidden = own.length > seen.length || (offscreenUnder ? Object.keys(offscreenUnder).some(under) : offscreenOmitted > 0)
+    || [...byNode.values()].some(item => item.hasMoreChildren === true && under(item.treeNodeId));
+  const more = hidden || seen.some(row => !row.name?.trim()) || named.length > ORDER_LIMITS.names, name = boxes[0].name?.trim();
+  const items = named.slice(0, ORDER_LIMITS.names).map(row => ({ name: row.name.slice(0, 200), ...(row.selected ? { selected: true } : {}), ...(row.enabled === false ? { enabled: false } : {}) }));
+  return { rows: new Set(seen), list: { ...(name ? { name: name.slice(0, 200) } : {}), items, ...(more ? { more: true } : {}) } };
 }
 // The window's own X. A title bar has one; a tab's or a page's "Close" is not in it.
 function closeButton(elements) {
@@ -325,8 +351,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
     if (verb === 'read' && value === '*') {
       await settle();
       const { elements, accessibility } = await observe(true);
-      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows);
-      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(allShown(seen, dialog?.accessibility ?? accessibility) ? { complete: true } : {}) }) };
+      const page = BROWSERS.has(program(window)), dialog = page ? undefined : openDialog(elements, accessibility), seen = dialog?.elements ?? elements, menu = page || dialog ? undefined : openMenu(elements, look.relatedWindows), open = page ? undefined : openList(elements, look.relatedWindows, accessibility);
+      return { title: String(window.title ?? '').slice(0, 200), ...(dialog ? { dialog: dialog.name.slice(0, 200) } : {}), ...(menu ? { menu } : {}), ...(open ? { list: open.list } : {}), ...shownText(seen), ...(page ? {} : { ...shownControls(seen), ...(!open?.list.more && allShown(seen, dialog?.accessibility ?? accessibility, open?.rows) ? { complete: true } : {}) }) };
     }
     const hits = await until(elements => containing(elements, value), waitMs, true);
     // The page's own words go with the miss: the answer is often there in other words, so no further look is needed.
