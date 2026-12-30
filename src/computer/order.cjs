@@ -277,7 +277,8 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   async function observe(all = false) {
     signal?.throwIfAborted();
     if (now() - started > ORDER_LIMITS.totalMs) throw stop('order_time_over');
-    const request = { sessionId: session.sessionId, screenshot: 'none', interactiveOnly: !all };
+    // A look at everything goes to the bottom: the switches of Settings lie deeper than the usual 8 levels, and the window is read in one piece anyway.
+    const request = { sessionId: session.sessionId, screenshot: 'none', interactiveOnly: !all, ...(all ? { accessibilityDepth: 32 } : {}) };
     // Every input ends with a fresh look of the same kind: it serves once as the next look, so a big list is not read twice.
     const ready = all ? undefined : after; after = undefined;
     const began = now(); look = ready ?? await controller.observe(request, options);
@@ -301,7 +302,7 @@ async function runOrder(controller, order, { signal, now = Date.now, sleep = ms 
   // Then a usual look again, so the next step does not act on this one.
   async function switchesBelow() {
     let all;
-    try { all = await controller.observe({ sessionId: session.sessionId, screenshot: 'none', interactiveOnly: true, includeOffscreen: true }, options); } catch { signal?.throwIfAborted(); }
+    try { all = await controller.observe({ sessionId: session.sessionId, screenshot: 'none', interactiveOnly: true, includeOffscreen: true, accessibilityDepth: 32 }, options); } catch { signal?.throwIfAborted(); }
     await observe(true);
     return once((all?.elements ?? []).filter(item => item.offscreen === true && item.name?.trim() && isSwitch(item))).slice(0, ORDER_LIMITS.switches).map(item => ({ name: item.name.slice(0, 200), toggleState: item.toggleState }));
   }

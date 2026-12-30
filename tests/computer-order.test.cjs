@@ -230,6 +230,13 @@ test('read * keeps on/off switches in a window full of buttons', async () => {
   assert.deepEqual((await run(c, [{ read: '*' }])).steps[0].outOfView, [{ name: 'Steam', toggleState: 'off' }]);
 });
 
+test('read * looks deeper than the usual 8 levels, where Settings keeps its switches', async () => {
+  const many = Array.from({ length: 30 }, (_, at) => item('b' + at, 'Key ' + at)), deep = item('s', 'OneDrive', 'Button', { toggleState: 'on' });
+  const c = fake({ screens: [many] }), plain = c.observe;
+  c.observe = async (request, ...rest) => { const seen = await plain.call(c, request, ...rest); return (request.accessibilityDepth ?? 8) > 8 ? { ...seen, elements: [...seen.elements, deep] } : seen; };
+  assert.deepEqual((await run(c, [{ read: '*' }])).steps[0].controls, [{ name: 'OneDrive', controlType: 'Button', toggleState: 'on' }]);
+});
+
 test('a wait for words a finished page does not have ends early and brings the text of the page', async () => {
   const words = [item('h', 'Serendipity', 'Text', { heading: true }), item('t', 'Horace Walpole made the word.', 'Text')];
   const go = async (look, processName = 'firefox') => {
